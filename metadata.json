@@ -1,0 +1,6 @@
+{
+  "name": "AxisCam",
+  "description": "Kamera foto dan video dengan stabilisasi giroskop 3D real-time, per-row rolling shutter compensation, dan smooth zoom berbasis C++ dan OpenGL ES.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

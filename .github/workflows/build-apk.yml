@@ -1,0 +1,124 @@
+name: Build AxisCam APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache Android SDK (API 36.1, NDK 28, CMake 4.1.2)
+        id: cache-android-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36.1
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
+            ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+            ${{ env.ANDROID_HOME }}/cmake/4.1.2
+          key: android-sdk-36.1-bt36.0.0-ndk28.2.13676358-cmake4.1.2-v1
+
+      - name: Install required Android SDK, NDK, and CMake
+        if: steps.cache-android-sdk.outputs.cache-hit != 'true'
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36.1" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;4.1.2"
+
+      - name: Cache native CMake build outputs
+        uses: actions/cache@v4
+        with:
+          path: app/.cxx
+          key: cxx-${{ hashFiles('app/src/main/cpp/**', 'app/build.gradle.kts') }}
+          restore-keys: |
+            cxx-
+
+      - name: Set up Gradle 9.3.1 with built-in caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.3.1
+
+      - name: Prepare debug keystore
+        run: |
+          if [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --build-cache --parallel --no-daemon
+
+      - name: Verify APK output
+        id: verify-apk
+        run: |
+          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_SRC" ]; then
+            echo "Debug APK not found or empty: $APK_SRC"
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          APK_NAMED="AxisCam-debug-${SHORT_SHA}.apk"
+          cp "$APK_SRC" "$APK_NAMED"
+          SIZE_MB=$(du -m "$APK_NAMED" | cut -f1)
+          echo "apk_path=${APK_NAMED}" >> "$GITHUB_OUTPUT"
+          echo "apk_size_mb=${SIZE_MB}" >> "$GITHUB_OUTPUT"
+          echo "Built ${APK_NAMED} (${SIZE_MB} MB)"
+
+      - name: Upload APK to GoFile
+        id: upload-gofile
+        run: |
+          APK_FILE="${{ steps.verify-apk.outputs.apk_path }}"
+          RESPONSE=$(curl -sS --fail-with-body -X POST "https://upload.gofile.io/uploadfile" \
+            -F "file=@${APK_FILE}")
+          echo "GoFile API response: ${RESPONSE}"
+          STATUS=$(echo "$RESPONSE" | jq -r '.status // empty')
+          DOWNLOAD_URL=$(echo "$RESPONSE" | jq -r '.data.downloadPage // empty')
+          if [ "$STATUS" != "ok" ] || [ -z "$DOWNLOAD_URL" ]; then
+            echo "GoFile upload failed: ${RESPONSE}"
+            exit 1
+          fi
+          echo "download_url=${DOWNLOAD_URL}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## AxisCam Debug APK Ready"
+            echo ""
+            echo "- **File:** \`${APK_FILE}\` (${{ steps.verify-apk.outputs.apk_size_mb }} MB)"
+            echo "- **GoFile Download:** ${DOWNLOAD_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK as GitHub Artifact (backup)
+        if: always() && steps.verify-apk.outputs.apk_path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: AxisCam-debug-apk
+          path: ${{ steps.verify-apk.outputs.apk_path }}
+          retention-days: 7

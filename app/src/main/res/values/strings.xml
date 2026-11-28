@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AxisCam</string>
+
+    <!-- Modes -->
+    <string name="mode_photo">FOTO</string>
+    <string name="mode_video">VIDEO</string>
+
+    <!-- Stabilization Modes -->
+    <string name="stab_off">Off</string>
+    <string name="stab_standard">Standar</string>
+    <string name="stab_ultra">Ultra</string>
+    <string name="stab_horizon">Horizon</string>
+    <string name="stab_off_desc">OIS optik aktif tanpa crop</string>
+    <string name="stab_standard_desc">OIS + Virtual Gimbal 3D ringan</string>
+    <string name="stab_ultra_desc">OIS + Gimbal 3D + Anti-Jello</string>
+    <string name="stab_horizon_desc">Open-Gate 4:3 kunci cakrawala</string>
+
+    <!-- Resolution & FPS Labels -->
+    <string name="res_1080p">1080P</string>
+    <string name="res_2k">2K</string>
+    <string name="res_4k">4K</string>
+    <string name="fps_format">%1$d</string>
+    <string name="res_fps_pill_format">%1$s · %2$d</string>
+    <string name="zoom_ratio_format">%1$.1f×</string>
+    <string name="zoom_preset_int_format">%1$d×</string>
+    <string name="horizon_deg_format">%1$.1f°</string>
+
+    <!-- Flash -->
+    <string name="flash_off">Flash Mati</string>
+    <string name="flash_auto">Flash Otomatis</string>
+    <string name="flash_on">Lampu Nyala</string>
+
+    <!-- Permissions -->
+    <string name="perm_camera_title">Akses Kamera Diperlukan</string>
+    <string name="perm_camera_rationale">AxisCam membutuhkan izin kamera untuk membuka sensor Camera2, stabilisasi giroskop real-time, dan mengambil foto maupun video.</string>
+    <string name="perm_camera_denied_permanent">Izin kamera ditolak permanen. Buka Pengaturan aplikasi untuk mengaktifkan akses kamera.</string>
+    <string name="perm_audio_rationale">Izin mikrofon diperlukan untuk merekam suara pada video. Tanpa izin ini video tetap direkam tanpa audio.</string>
+    <string name="action_grant_permission">Izinkan Kamera</string>
+    <string name="action_open_settings">Buka Pengaturan</string>
+
+    <!-- Status & Errors -->
+    <string name="status_photo_saved">Foto tersimpan</string>
+    <string name="status_video_saved">Video tersimpan</string>
+    <string name="status_recording_no_audio">Merekam tanpa audio</string>
+    <string name="error_camera_open">Gagal membuka kamera: %1$s</string>
+    <string name="error_camera_disconnected">Koneksi kamera terputus.</string>
+    <string name="error_camera_session">Gagal mengonfigurasi sesi kamera.</string>
+    <string name="error_recording_start">Gagal memulai perekaman: %1$s</string>
+    <string name="error_recording_save">Gagal memverifikasi atau menyimpan video.</string>
+    <string name="error_photo_capture">Gagal mengambil foto: %1$s</string>
+    <string name="error_photo_save">Gagal menyimpan foto ke galeri.</string>
+    <string name="error_no_gallery_app">Tidak ada aplikasi galeri untuk membuka media.</string>
+    <string name="error_native_engine">Gagal menginisialisasi engine stabilisasi native.</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_shutter_photo">Ambil foto</string>
+    <string name="cd_shutter_video_start">Mulai rekam video</string>
+    <string name="cd_shutter_video_stop">Hentikan rekaman video</string>
+    <string name="cd_switch_camera">Ganti kamera depan atau belakang</string>
+    <string name="cd_flash_toggle">Ubah mode lampu kilat</string>
+    <string name="cd_stabilization_toggle">Ubah mode stabilisasi</string>
+    <string name="cd_resolution_toggle">Pilih resolusi dan frame rate</string>
+    <string name="cd_gallery_thumb">Buka media terakhir di galeri</string>
+    <string name="cd_zoom_preset">Pilih zoom %1$s</string>
+    <string name="cd_exposure_slider">Atur kompensasi eksposur</string>
+    <string name="cd_camera_preview">Pratinjau kamera langsung</string>
+    <string name="cd_horizon_indicator">Indikator kemiringan cakrawala</string>
+</resources>

@@ -1,0 +1,635 @@
+package com.example.engine.gl
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.util.Size
+import android.view.Choreographer
+import android.view.Surface
+import com.example.engine.model.AxisEngineConstants
+import com.example.engine.model.CameraLensProfile
+import com.example.engine.model.FrameSensorMetadata
+import com.example.engine.nativebridge.NativeEngineBridge
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+class CameraGlRenderer(
+    private val nativeBridge: NativeEngineBridge,
+    private val onHardwareZoomRequest: (Float) -> Unit,
+    private val onTelemetryUpdate: (effectiveZoom: Float, horizonRollDeg: Float) -> Unit,
+    private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
+) {
+    private val glThread = HandlerThread("AxisGlThread", android.os.Process.THREAD_PRIORITY_DISPLAY)
+    private lateinit var glHandler: Handler
+
+    private var eglCore: EglCore? = null
+    private var dummySurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var previewWidth = 1080
+    private var previewHeight = 1920
+    private var encoderWidth = 1080
+    private var encoderHeight = 1920
+
+    private var oesTextureId = 0
+    private var surfaceTexture: SurfaceTexture? = null
+    private var shaderProgram = 0
+    private var aPositionLoc = -1
+    private var aTexCoordLoc = -1
+    private var uTexMatrixLoc = -1
+
+    private val stMatrix = FloatArray(16)
+    private val orientationMatrix = FloatArray(16)
+    private val combinedTexMatrix = FloatArray(16)
+
+    @Volatile private var activeProfile: CameraLensProfile? = null
+    @Volatile private var streamSize: Size = Size(1920, 1080)
+    @Volatile private var isRecording = false
+    @Volatile private var recordStartElapsedNs = 0L
+    @Volatile private var lastEncoderPtsNs = -1L
+    @Volatile private var hasFrameAvailable = false
+    @Volatile private var latestGyroAnchorNs = 0L
+
+    private var lastChoreographerNs = 0L
+    private var lastRequestedHwZoom = 1.0f
+    private var currentGpuZoom = 1.0f
+    private var currentEffectiveZoom = 1.0f
+    private var clockDomainOffsetNs = 0L
+    private var hasClockDomainOffset = false
+    private var lastSensorTimestampNs = 0L
+    private var lastRollingShutterSkewNs = 12_000_000L
+    private var lastTelemetryEmitMs = 0L
+
+    private val metadataCache = ConcurrentHashMap<Long, FrameSensorMetadata>()
+    private var pendingPhotoCallback: ((Result<Bitmap>) -> Unit)? = null
+    private var pendingPhotoWidth = 2160
+    private var pendingPhotoHeight = 3840
+
+    private var choreographer: Choreographer? = null
+    @Volatile private var isReleased = false
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (isReleased) return
+            val dtSec = if (lastChoreographerNs > 0L) {
+                ((frameTimeNanos - lastChoreographerNs) * 1e-9).toFloat().coerceIn(0.002f, 0.05f)
+            } else {
+                1f / 60f
+            }
+            lastChoreographerNs = frameTimeNanos
+
+            val zoomStep = nativeBridge.stepZoom(dtSec)
+            currentEffectiveZoom = zoomStep.effectiveZoom
+            currentGpuZoom = zoomStep.gpuZoom
+
+            if (abs(zoomStep.hardwareZoom - lastRequestedHwZoom) >= AxisEngineConstants.HARDWARE_ZOOM_EPSILON) {
+                lastRequestedHwZoom = zoomStep.hardwareZoom
+                onHardwareZoomRequest(zoomStep.hardwareZoom)
+            }
+
+            // Re-render preview during active smooth zoom even between 30fps camera frames (up to 144Hz visual zoom!)
+            if (hasFrameAvailable && !zoomStep.settled && previewSurface != EGL14.EGL_NO_SURFACE) {
+                renderPreviewOnly(lastSensorTimestampNs, lastRollingShutterSkewNs)
+            }
+
+            choreographer?.postFrameCallback(this)
+        }
+    }
+
+    fun start() {
+        glThread.start()
+        glHandler = Handler(glThread.looper)
+        glHandler.post {
+            try {
+                initGlResources()
+                choreographer = Choreographer.getInstance()
+                choreographer?.postFrameCallback(frameCallback)
+            } catch (e: Exception) {
+                Log.e(TAG, "GL initialization failed", e)
+            }
+        }
+    }
+
+    fun updateCameraConfig(profile: CameraLensProfile, newStreamSize: Size) {
+        activeProfile = profile
+        streamSize = newStreamSize
+        hasClockDomainOffset = false
+        glHandler.post {
+            surfaceTexture?.setDefaultBufferSize(newStreamSize.width, newStreamSize.height)
+            rebuildOrientationMatrix(profile)
+        }
+    }
+
+    fun recordLatestGyroTimestamp(tsNs: Long) {
+        latestGyroAnchorNs = tsNs
+    }
+
+    fun submitFrameMetadata(metadata: FrameSensorMetadata) {
+        metadataCache[metadata.timestampNs] = metadata
+        if (metadataCache.size > 24) {
+            val oldest = metadataCache.keys.minOrNull()
+            if (oldest != null) metadataCache.remove(oldest)
+        }
+    }
+
+    private var currentPreviewNativeSurface: Surface? = null
+
+    fun setPreviewSurface(surface: Surface?, width: Int, height: Int) {
+        if (isReleased) return
+        glHandler.post {
+            val core = eglCore ?: return@post
+            if (surface != null && surface === currentPreviewNativeSurface && previewSurface != EGL14.EGL_NO_SURFACE) {
+                if (width > 0 && height > 0) {
+                    previewWidth = width
+                    previewHeight = height
+                }
+                return@post
+            }
+            if (previewSurface != EGL14.EGL_NO_SURFACE) {
+                core.makeCurrent(dummySurface)
+                core.releaseSurface(previewSurface)
+                previewSurface = EGL14.EGL_NO_SURFACE
+            }
+            currentPreviewNativeSurface = null
+            if (surface != null && surface.isValid && width > 0 && height > 0) {
+                try {
+                    previewSurface = core.createWindowSurface(surface)
+                    currentPreviewNativeSurface = surface
+                    previewWidth = width
+                    previewHeight = height
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed creating preview EGLSurface", e)
+                }
+            }
+        }
+    }
+
+    fun updatePreviewViewport(width: Int, height: Int) {
+        if (isReleased || width <= 0 || height <= 0) return
+        glHandler.post {
+            previewWidth = width
+            previewHeight = height
+        }
+    }
+
+    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, startElapsedNs: Long) {
+        if (isReleased) return
+        val latch = CountDownLatch(1)
+        glHandler.post {
+            try {
+                val core = eglCore ?: return@post
+                if (encoderSurface != EGL14.EGL_NO_SURFACE) {
+                    core.makeCurrent(dummySurface)
+                    core.releaseSurface(encoderSurface)
+                    encoderSurface = EGL14.EGL_NO_SURFACE
+                }
+                encoderSurface = core.createWindowSurface(surface)
+                encoderWidth = width
+                encoderHeight = height
+                recordStartElapsedNs = startElapsedNs
+                lastEncoderPtsNs = -1L
+                isRecording = true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed attaching encoder surface", e)
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(1500, TimeUnit.MILLISECONDS)
+    }
+
+    fun detachEncoderSurface() {
+        if (isReleased) return
+        val latch = CountDownLatch(1)
+        glHandler.post {
+            try {
+                isRecording = false
+                val core = eglCore
+                if (core != null && encoderSurface != EGL14.EGL_NO_SURFACE) {
+                    core.makeCurrent(dummySurface)
+                    core.releaseSurface(encoderSurface)
+                }
+                encoderSurface = EGL14.EGL_NO_SURFACE
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(1500, TimeUnit.MILLISECONDS)
+    }
+
+    fun captureStabilizedPhoto(width: Int, height: Int, callback: (Result<Bitmap>) -> Unit) {
+        if (isReleased) {
+            callback(Result.failure(IllegalStateException("Renderer released")))
+            return
+        }
+        glHandler.post {
+            if (!hasFrameAvailable) {
+                callback(Result.failure(IllegalStateException("Camera frame not ready yet")))
+                return@post
+            }
+            pendingPhotoWidth = width
+            pendingPhotoHeight = height
+            pendingPhotoCallback = callback
+            capturePhotoToFboNow()
+        }
+    }
+
+    fun release() {
+        if (isReleased) return
+        isReleased = true
+        val latch = CountDownLatch(1)
+        glHandler.post {
+            try {
+                choreographer?.removeFrameCallback(frameCallback)
+                surfaceTexture?.setOnFrameAvailableListener(null)
+                surfaceTexture?.release()
+                surfaceTexture = null
+
+                val core = eglCore
+                if (core != null) {
+                    if (previewSurface != EGL14.EGL_NO_SURFACE) {
+                        core.releaseSurface(previewSurface)
+                        previewSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    if (encoderSurface != EGL14.EGL_NO_SURFACE) {
+                        core.releaseSurface(encoderSurface)
+                        encoderSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    if (dummySurface != EGL14.EGL_NO_SURFACE) {
+                        core.releaseSurface(dummySurface)
+                        dummySurface = EGL14.EGL_NO_SURFACE
+                    }
+                    if (shaderProgram != 0) {
+                        GLES20.glDeleteProgram(shaderProgram)
+                        shaderProgram = 0
+                    }
+                    if (oesTextureId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
+                        oesTextureId = 0
+                    }
+                    core.release()
+                }
+                eglCore = null
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(2000, TimeUnit.MILLISECONDS)
+        glThread.quitSafely()
+    }
+
+    private fun initGlResources() {
+        val core = EglCore()
+        eglCore = core
+        dummySurface = core.createOffscreenSurface(1, 1)
+        core.makeCurrent(dummySurface)
+
+        val texIds = IntArray(1)
+        GLES20.glGenTextures(1, texIds, 0)
+        oesTextureId = texIds[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        shaderProgram = buildShaderProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        aPositionLoc = GLES20.glGetAttribLocation(shaderProgram, "aPosition")
+        aTexCoordLoc = GLES20.glGetAttribLocation(shaderProgram, "aTexCoord")
+        uTexMatrixLoc = GLES20.glGetUniformLocation(shaderProgram, "uTexMatrix")
+
+        Matrix.setIdentityM(orientationMatrix, 0)
+
+        val st = SurfaceTexture(oesTextureId)
+        st.setDefaultBufferSize(streamSize.width, streamSize.height)
+        st.setOnFrameAvailableListener({ onCameraFrameAvailable() }, glHandler)
+        surfaceTexture = st
+        onSurfaceTextureReady(st)
+    }
+
+    private fun rebuildOrientationMatrix(profile: CameraLensProfile) {
+        // Map upright portrait UV (u, v) in [0,1] into sensor landscape buffer UV before SurfaceTexture stMatrix
+        Matrix.setIdentityM(orientationMatrix, 0)
+        Matrix.translateM(orientationMatrix, 0, 0.5f, 0.5f, 0f)
+        if (profile.isFront) {
+            // Front camera (270 deg sensor orientation) + natural selfie mirror
+            Matrix.rotateM(orientationMatrix, 0, profile.sensorOrientation.toFloat(), 0f, 0f, 1f)
+            Matrix.scaleM(orientationMatrix, 0, 1f, -1f, 1f)
+        } else {
+            // Back camera (90 deg sensor orientation -> rotate UV +90 deg CCW around center)
+            Matrix.rotateM(orientationMatrix, 0, profile.sensorOrientation.toFloat(), 0f, 0f, 1f)
+        }
+        Matrix.translateM(orientationMatrix, 0, -0.5f, -0.5f, 0f)
+    }
+
+    private fun onCameraFrameAvailable() {
+        if (isReleased) return
+        val core = eglCore ?: return
+        val st = surfaceTexture ?: return
+
+        try {
+            core.makeCurrent(dummySurface)
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
+            Matrix.multiplyMM(combinedTexMatrix, 0, stMatrix, 0, orientationMatrix, 0)
+            hasFrameAvailable = true
+
+            val rawTsNs = st.timestamp
+            val meta = metadataCache[rawTsNs]
+            val rollingSkewNs = meta?.rollingShutterSkewNs ?: 12_000_000L
+
+            val syncedTsNs = alignTimestampToGyroClock(rawTsNs)
+            lastSensorTimestampNs = syncedTsNs
+            lastRollingShutterSkewNs = rollingSkewNs
+
+            // 1. Render live stabilized frame to Preview Surface
+            if (previewSurface != EGL14.EGL_NO_SURFACE) {
+                renderToSurface(
+                    targetSurface = previewSurface,
+                    viewportW = previewWidth,
+                    viewportH = previewHeight,
+                    frameTsNs = syncedTsNs,
+                    rollingSkewNs = rollingSkewNs,
+                    presentationTimeNs = null,
+                )
+            }
+
+            // 2. Render identical stabilized frame to MediaCodec Encoder Surface (if recording)
+            if (isRecording && encoderSurface != EGL14.EGL_NO_SURFACE) {
+                val nowElapsedNs = SystemClock.elapsedRealtimeNanos()
+                var ptsNs = (nowElapsedNs - recordStartElapsedNs).coerceAtLeast(0L)
+                if (ptsNs <= lastEncoderPtsNs) {
+                    ptsNs = lastEncoderPtsNs + 1_000_000L
+                }
+                lastEncoderPtsNs = ptsNs
+                renderToSurface(
+                    targetSurface = encoderSurface,
+                    viewportW = encoderWidth,
+                    viewportH = encoderHeight,
+                    frameTsNs = syncedTsNs,
+                    rollingSkewNs = rollingSkewNs,
+                    presentationTimeNs = ptsNs,
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Frame render error", e)
+        }
+    }
+
+    private fun renderPreviewOnly(frameTsNs: Long, rollingSkewNs: Long) {
+        if (previewSurface == EGL14.EGL_NO_SURFACE) return
+        renderToSurface(
+            targetSurface = previewSurface,
+            viewportW = previewWidth,
+            viewportH = previewHeight,
+            frameTsNs = frameTsNs,
+            rollingSkewNs = rollingSkewNs,
+            presentationTimeNs = null,
+        )
+    }
+
+    private fun renderToSurface(
+        targetSurface: EGLSurface,
+        viewportW: Int,
+        viewportH: Int,
+        frameTsNs: Long,
+        rollingSkewNs: Long,
+        presentationTimeNs: Long?,
+    ) {
+        val core = eglCore ?: return
+        val profile = activeProfile ?: return
+
+        val sensorPortraitAspect = computeSensorPortraitAspect(profile)
+        val outputAspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+
+        val telemetry = nativeBridge.computeFrameMesh(
+            frameTimestampNs = frameTsNs,
+            rollingShutterSkewNs = rollingSkewNs,
+            fovPortraitHorizontalRad = profile.fovPortraitHorizontalRad,
+            fovPortraitVerticalRad = profile.fovPortraitVerticalRad,
+            sensorPortraitAspect = sensorPortraitAspect,
+            outputAspect = outputAspect,
+            gpuZoomFactor = currentGpuZoom,
+            isFrontCamera = profile.isFront,
+        )
+
+        core.makeCurrent(targetSurface)
+        GLES20.glViewport(0, 0, viewportW, viewportH)
+        drawStabilizedMesh()
+
+        if (presentationTimeNs != null) {
+            core.setPresentationTime(targetSurface, presentationTimeNs)
+        }
+        core.swapBuffers(targetSurface)
+
+        val nowMs = SystemClock.uptimeMillis()
+        if (presentationTimeNs == null && nowMs - lastTelemetryEmitMs >= 33L) {
+            lastTelemetryEmitMs = nowMs
+            onTelemetryUpdate(currentEffectiveZoom, telemetry.horizonRollDeg)
+        }
+    }
+
+    private fun capturePhotoToFboNow() {
+        val cb = pendingPhotoCallback ?: return
+        pendingPhotoCallback = null
+        val core = eglCore
+        val profile = activeProfile
+        if (core == null || profile == null) {
+            cb(Result.failure(IllegalStateException("Camera GL state unavailable")))
+            return
+        }
+
+        val w = pendingPhotoWidth
+        val h = pendingPhotoHeight
+        val fboIds = IntArray(1)
+        val texIds = IntArray(1)
+
+        try {
+            core.makeCurrent(dummySurface)
+            GLES20.glGenFramebuffers(1, fboIds, 0)
+            GLES20.glGenTextures(1, texIds, 0)
+
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_RGBA,
+                w,
+                h,
+                0,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                null,
+            )
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboIds[0])
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER,
+                GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D,
+                texIds[0],
+                0,
+            )
+
+            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+            check(status == GLES20.GL_FRAMEBUFFER_COMPLETE) { "Offscreen FBO incomplete: $status" }
+
+            val sensorPortraitAspect = computeSensorPortraitAspect(profile)
+            val outputAspect = w.toFloat() / h.toFloat()
+            nativeBridge.computeFrameMesh(
+                frameTimestampNs = lastSensorTimestampNs,
+                rollingShutterSkewNs = lastRollingShutterSkewNs,
+                fovPortraitHorizontalRad = profile.fovPortraitHorizontalRad,
+                fovPortraitVerticalRad = profile.fovPortraitVerticalRad,
+                sensorPortraitAspect = sensorPortraitAspect,
+                outputAspect = outputAspect,
+                gpuZoomFactor = currentGpuZoom,
+                isFrontCamera = profile.isFront,
+            )
+
+            GLES20.glViewport(0, 0, w, h)
+            drawStabilizedMesh()
+            GLES20.glFinish()
+
+            val pixelBuffer = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuffer)
+            pixelBuffer.rewind()
+
+            val rawBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            rawBitmap.copyPixelsFromBuffer(pixelBuffer)
+
+            // Flip OpenGL bottom-left origin to Android top-left upright bitmap
+            val flipMatrix = android.graphics.Matrix().apply { postScale(1f, -1f, w / 2f, h / 2f) }
+            val uprightBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, w, h, flipMatrix, false)
+            rawBitmap.recycle()
+
+            cb(Result.success(uprightBitmap))
+        } catch (e: Exception) {
+            Log.e(TAG, "Stabilized FBO photo capture failed", e)
+            cb(Result.failure(e))
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            if (texIds[0] != 0) GLES20.glDeleteTextures(1, texIds, 0)
+            if (fboIds[0] != 0) GLES20.glDeleteFramebuffers(1, fboIds, 0)
+        }
+    }
+
+    private fun drawStabilizedMesh() {
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(shaderProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, combinedTexMatrix, 0)
+
+        val strideBytes = AxisEngineConstants.FLOATS_PER_VERTEX * Float.SIZE_BYTES
+        val vertexBuffer = nativeBridge.meshFloatBuffer
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(aPositionLoc)
+        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, strideBytes, vertexBuffer)
+
+        vertexBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, strideBytes, vertexBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, AxisEngineConstants.MESH_VERTICES)
+
+        GLES20.glDisableVertexAttribArray(aPositionLoc)
+        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+    }
+
+    private fun computeSensorPortraitAspect(profile: CameraLensProfile): Float {
+        val isRotated = profile.sensorOrientation == 90 || profile.sensorOrientation == 270
+        return if (isRotated) {
+            streamSize.height.toFloat() / streamSize.width.coerceAtLeast(1).toFloat()
+        } else {
+            streamSize.width.toFloat() / streamSize.height.coerceAtLeast(1).toFloat()
+        }
+    }
+
+    private fun alignTimestampToGyroClock(rawCameraTsNs: Long): Long {
+        val gyroAnchor = latestGyroAnchorNs
+        if (gyroAnchor <= 0L) return rawCameraTsNs
+        val diff = gyroAnchor - rawCameraTsNs
+        if (!hasClockDomainOffset && abs(diff) > 500_000_000L) {
+            clockDomainOffsetNs = diff
+            hasClockDomainOffset = true
+        }
+        return if (hasClockDomainOffset) rawCameraTsNs + clockDomainOffsetNs else rawCameraTsNs
+    }
+
+    private fun buildShaderProgram(vertexSrc: String, fragmentSrc: String): Int {
+        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, vertexSrc)
+        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSrc)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vShader)
+        GLES20.glAttachShader(program, fShader)
+        GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            val info = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            throw IllegalStateException("Shader link failed: $info")
+        }
+        GLES20.glDeleteShader(vShader)
+        GLES20.glDeleteShader(fShader)
+        return program
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            val info = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            throw IllegalStateException("Shader compile failed: $info")
+        }
+        return shader
+    }
+
+    private companion object {
+        const val TAG = "AxisGlRenderer"
+
+        const val VERTEX_SHADER = """
+            attribute vec2 aPosition;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+
+        const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision highp float;
+            uniform samplerExternalOES sTexture;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTexCoord);
+            }
+        """
+    }
+}
