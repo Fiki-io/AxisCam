@@ -93,11 +93,20 @@ class CameraGlRenderer(
 
             val zoomStep = nativeBridge.stepZoom(dtSec)
             currentEffectiveZoom = zoomStep.effectiveZoom
-            currentGpuZoom = zoomStep.gpuZoom
 
-            if (abs(zoomStep.hardwareZoom - lastRequestedHwZoom) >= AxisEngineConstants.HARDWARE_ZOOM_EPSILON) {
-                lastRequestedHwZoom = zoomStep.hardwareZoom
-                onHardwareZoomRequest(zoomStep.hardwareZoom)
+            val profile = activeProfile
+            val isAuxWide = profile?.isAuxiliaryWide == true
+            val lensGpuZoom = if (isAuxWide) {
+                (zoomStep.effectiveZoom / AUX_WIDE_BASE_ZOOM).coerceIn(1.0f, 2.5f)
+            } else {
+                zoomStep.gpuZoom
+            }
+            currentGpuZoom = lensGpuZoom
+
+            val targetHwZoom = if (isAuxWide) 1.0f else zoomStep.hardwareZoom
+            if (abs(targetHwZoom - lastRequestedHwZoom) >= AxisEngineConstants.HARDWARE_ZOOM_EPSILON) {
+                lastRequestedHwZoom = targetHwZoom
+                onHardwareZoomRequest(targetHwZoom)
             }
 
             // Re-render preview during active smooth zoom even between 30fps camera frames (up to 144Hz visual zoom!)
@@ -344,7 +353,15 @@ class CameraGlRenderer(
             core.makeCurrent(dummySurface)
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
-            Matrix.multiplyMM(combinedTexMatrix, 0, stMatrix, 0, orientationMatrix, 0)
+            // Camera2 HAL on Android often embeds the 90/270 deg sensor orientation transform directly in stMatrix
+            // (off-diagonal rotation components |m[1]| > 0.5 and |m[0]| < 0.5). Only apply our fallback
+            // orientationMatrix when stMatrix has NOT already rotated the buffer.
+            val halPreRotated = abs(stMatrix[0]) < 0.5f && abs(stMatrix[1]) > 0.5f
+            if (halPreRotated) {
+                System.arraycopy(stMatrix, 0, combinedTexMatrix, 0, 16)
+            } else {
+                Matrix.multiplyMM(combinedTexMatrix, 0, stMatrix, 0, orientationMatrix, 0)
+            }
             hasFrameAvailable = true
 
             val rawTsNs = st.timestamp
@@ -610,6 +627,7 @@ class CameraGlRenderer(
 
     private companion object {
         const val TAG = "AxisGlRenderer"
+        const val AUX_WIDE_BASE_ZOOM = 0.6f
 
         const val VERTEX_SHADER = """
             attribute vec2 aPosition;

@@ -76,13 +76,15 @@ ZoomStepResult ZoomSpringEngine::step(float dtSec) {
     //   using 4K oversampled pixels (zero HAL lag, 1:1 sensor sharpness up to 2x on 1080p).
     // - Above maxLosslessGpuZoom: request Camera2 hardwareZoom = effectiveZoom / maxLosslessGpuZoom,
     //   while GPU residual = effectiveZoom / appliedHardwareZoom absorbs frame-to-frame HAL latency.
-    double requestedHwZoom = minZoom_;
+    double requestedHwZoom = 1.0;
     if (effectiveZoom > maxLosslessGpuZoom_) {
-        requestedHwZoom = std::max(minZoom_, std::min(maxZoom_, effectiveZoom / maxLosslessGpuZoom_));
+        requestedHwZoom = std::max(1.0, std::min(maxZoom_, effectiveZoom / maxLosslessGpuZoom_));
+    } else if (effectiveZoom < 1.0) {
+        requestedHwZoom = std::max(minZoom_, effectiveZoom);
     }
 
-    const double safeAppliedHw = std::max(minZoom_, appliedHardwareZoom_);
-    double gpuZoom = effectiveZoom / safeAppliedHw;
+    const double safeAppliedHw = std::max(1.0, appliedHardwareZoom_);
+    double gpuZoom = (effectiveZoom >= 1.0) ? (effectiveZoom / safeAppliedHw) : 1.0;
     gpuZoom = std::max(1.0, std::min(maxLosslessGpuZoom_ * 1.5, gpuZoom));
 
     return {

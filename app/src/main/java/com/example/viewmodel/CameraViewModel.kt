@@ -331,7 +331,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 onFrameMetadata = { meta -> renderer.submitFrameMetadata(meta) },
                 onAppliedHardwareZoom = { appliedHw -> bridge.setAppliedHardwareZoom(appliedHw) },
                 onError = { message ->
-                    showStatus(CameraStatusMessage.ErrorText(message))
+                    val current = activeProfile
+                    if (current != null && current.isAuxiliaryWide && rearMainProfile != null) {
+                        // OEM HAL rejected opening hidden auxiliary lens; fall back cleanly to rear main
+                        rearAuxWideProfile = null
+                        activeProfile = rearMainProfile
+                        nativeBridge?.resetStabilization()
+                        applyProfileToState(rearMainProfile!!, resetZoom = true)
+                        openActiveCameraIfReady()
+                    } else {
+                        showStatus(CameraStatusMessage.ErrorText(message))
+                    }
                 },
             )
             camera2Controller = cam2
@@ -442,9 +452,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             1.65f
         }
 
+        val effectiveMinZoom = if (!state.isFrontCamera && rearAuxWideProfile != null) {
+            0.6f
+        } else {
+            profile.minZoom.coerceAtLeast(1.0f)
+        }
+        val effectiveMaxZoom = if (!state.isFrontCamera && rearMainProfile != null) {
+            rearMainProfile!!.maxZoom.coerceAtLeast(1.0f)
+        } else {
+            profile.maxZoom.coerceAtLeast(1.0f)
+        }
+
         bridge.configureZoom(
-            minZoom = profile.minZoom.coerceAtLeast(1.0f),
-            maxZoom = profile.maxZoom.coerceAtLeast(1.0f),
+            minZoom = effectiveMinZoom,
+            maxZoom = effectiveMaxZoom,
             maxLosslessGpuZoom = losslessGpuCeiling,
         )
     }
