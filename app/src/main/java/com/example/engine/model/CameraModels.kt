@@ -32,6 +32,7 @@ object AxisEngineConstants {
     const val FOCUS_INDICATOR_TIMEOUT_MS = 2_400L
     const val STATUS_TOAST_TIMEOUT_MS = 2_200L
     const val HARDWARE_ZOOM_EPSILON = 0.008f
+    const val HARDWARE_ZOOM_DISPATCH_INTERVAL_MS = 28L
 }
 
 enum class CaptureMode {
@@ -75,6 +76,8 @@ data class CameraLensProfile(
     val maxZoom: Float,
     val fovPortraitHorizontalRad: Float,
     val fovPortraitVerticalRad: Float,
+    val sensorActiveAspect: Float,
+    val timestampSourceRealtime: Boolean,
     val exposureCompRange: Range<Int>,
     val exposureCompStep: Float,
     val supportedFps: List<Int>,
@@ -89,6 +92,7 @@ data class FrameSensorMetadata(
     val rollingShutterSkewNs: Long,
     val exposureTimeNs: Long,
     val focalLengthMm: Float,
+    val appliedHardwareZoom: Float = 1.0f,
 )
 
 data class LastMediaItem(

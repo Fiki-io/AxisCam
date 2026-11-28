@@ -24,6 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.atan
+import kotlin.math.tan
 
 class CameraGlRenderer(
     private val nativeBridge: NativeEngineBridge,
@@ -57,6 +59,8 @@ class CameraGlRenderer(
 
     @Volatile private var activeProfile: CameraLensProfile? = null
     @Volatile private var streamSize: Size = Size(1920, 1080)
+    @Volatile private var pendingSessionProfile: CameraLensProfile? = null
+    @Volatile private var pendingSessionStreamSize: Size? = null
     @Volatile private var isRecording = false
     @Volatile private var recordStartElapsedNs = 0L
     @Volatile private var lastEncoderPtsNs = -1L
@@ -65,12 +69,12 @@ class CameraGlRenderer(
 
     private var lastChoreographerNs = 0L
     private var lastRequestedHwZoom = 1.0f
+    private var lastHwZoomDispatchMs = 0L
+    private var lastFrameAppliedHwZoom = 1.0f
     private var currentGpuZoom = 1.0f
     private var currentEffectiveZoom = 1.0f
-    private var clockDomainOffsetNs = 0L
-    private var hasClockDomainOffset = false
-    private var lastSensorTimestampNs = 0L
-    private var lastRollingShutterSkewNs = 12_000_000L
+    private var bootMinusMonoOffsetNs = 0L
+    private var hasBootMinusMonoOffset = false
     private var lastTelemetryEmitMs = 0L
 
     private val metadataCache = ConcurrentHashMap<Long, FrameSensorMetadata>()
@@ -95,23 +99,24 @@ class CameraGlRenderer(
             currentEffectiveZoom = zoomStep.effectiveZoom
 
             val profile = activeProfile
-            val isAuxWide = profile?.isAuxiliaryWide == true
-            val lensGpuZoom = if (isAuxWide) {
-                (zoomStep.effectiveZoom / AUX_WIDE_BASE_ZOOM).coerceIn(1.0f, 2.5f)
-            } else {
-                zoomStep.gpuZoom
-            }
-            currentGpuZoom = lensGpuZoom
+            if (profile != null) {
+                currentGpuZoom = computeCurrentGpuZoom(profile, currentEffectiveZoom, lastFrameAppliedHwZoom)
 
-            val targetHwZoom = if (isAuxWide) 1.0f else zoomStep.hardwareZoom
-            if (abs(targetHwZoom - lastRequestedHwZoom) >= AxisEngineConstants.HARDWARE_ZOOM_EPSILON) {
-                lastRequestedHwZoom = targetHwZoom
-                onHardwareZoomRequest(targetHwZoom)
+                val targetHwZoom = if (profile.isAuxiliaryWide) 1.0f else zoomStep.hardwareZoom
+                val nowMs = SystemClock.uptimeMillis()
+                val hwZoomChanged = abs(targetHwZoom - lastRequestedHwZoom) >= AxisEngineConstants.HARDWARE_ZOOM_EPSILON
+                val cadenceReady = (nowMs - lastHwZoomDispatchMs) >= AxisEngineConstants.HARDWARE_ZOOM_DISPATCH_INTERVAL_MS
+                if (hwZoomChanged && (cadenceReady || zoomStep.settled)) {
+                    lastRequestedHwZoom = targetHwZoom
+                    lastHwZoomDispatchMs = nowMs
+                    onHardwareZoomRequest(targetHwZoom)
+                }
             }
 
-            // Re-render preview during active smooth zoom even between 30fps camera frames (up to 144Hz visual zoom!)
+            // Re-render preview during active smooth zoom using pure read-only buildFrameMesh
+            // (never steps the gimbal filter, eliminating 144Hz jitter)
             if (hasFrameAvailable && !zoomStep.settled && previewSurface != EGL14.EGL_NO_SURFACE) {
-                renderPreviewOnly(lastSensorTimestampNs, lastRollingShutterSkewNs)
+                renderPreviewOnly()
             }
 
             choreographer?.postFrameCallback(this)
@@ -133,13 +138,28 @@ class CameraGlRenderer(
     }
 
     fun updateCameraConfig(profile: CameraLensProfile, newStreamSize: Size) {
-        activeProfile = profile
-        streamSize = newStreamSize
-        hasClockDomainOffset = false
-        glHandler.post {
-            surfaceTexture?.setDefaultBufferSize(newStreamSize.width, newStreamSize.height)
-            rebuildOrientationMatrix(profile)
+        val current = activeProfile
+        if (current == null || current.cameraId == profile.cameraId) {
+            activeProfile = profile
+            streamSize = newStreamSize
+            hasBootMinusMonoOffset = false
+            glHandler.post {
+                surfaceTexture?.setDefaultBufferSize(newStreamSize.width, newStreamSize.height)
+                rebuildOrientationMatrix(profile)
+            }
+        } else {
+            // Switching physical cameras (e.g. 0.6x <-> 1.0x or rear <-> front):
+            // wait until the new CameraCaptureSession is configured and delivers its first frame
+            // so the old camera's texture never pops in scale during handover.
+            glHandler.post {
+                surfaceTexture?.setDefaultBufferSize(newStreamSize.width, newStreamSize.height)
+            }
         }
+    }
+
+    fun onNewSessionConfigured(profile: CameraLensProfile, configuredSize: Size) {
+        pendingSessionProfile = profile
+        pendingSessionStreamSize = configuredSize
     }
 
     fun recordLatestGyroTimestamp(tsNs: Long) {
@@ -148,7 +168,7 @@ class CameraGlRenderer(
 
     fun submitFrameMetadata(metadata: FrameSensorMetadata) {
         metadataCache[metadata.timestampNs] = metadata
-        if (metadataCache.size > 24) {
+        if (metadataCache.size > 28) {
             val oldest = metadataCache.keys.minOrNull()
             if (oldest != null) metadataCache.remove(oldest)
         }
@@ -350,6 +370,26 @@ class CameraGlRenderer(
         val st = surfaceTexture ?: return
 
         try {
+            // Promote pending camera profile on the first frame produced by the new CameraCaptureSession
+            val pendingProfile = pendingSessionProfile
+            if (pendingProfile != null) {
+                val pendingSize = pendingSessionStreamSize ?: streamSize
+                pendingSessionProfile = null
+                pendingSessionStreamSize = null
+                val cameraChanged = activeProfile?.cameraId != pendingProfile.cameraId
+                activeProfile = pendingProfile
+                streamSize = pendingSize
+                hasBootMinusMonoOffset = false
+                if (cameraChanged) {
+                    lastFrameAppliedHwZoom = 1.0f
+                    lastRequestedHwZoom = 1.0f
+                    metadataCache.clear()
+                }
+                rebuildOrientationMatrix(pendingProfile)
+            }
+
+            val profile = activeProfile ?: return
+
             core.makeCurrent(dummySurface)
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
@@ -365,26 +405,38 @@ class CameraGlRenderer(
             hasFrameAvailable = true
 
             val rawTsNs = st.timestamp
-            val meta = metadataCache[rawTsNs]
-            val rollingSkewNs = meta?.rollingShutterSkewNs ?: 12_000_000L
+            val meta = findMetadataForTimestamp(rawTsNs)
+            val rollingSkewNs = meta?.rollingShutterSkewNs ?: 11_000_000L
+            val exposureTimeNs = meta?.exposureTimeNs ?: 10_000_000L
+            if (meta != null) {
+                lastFrameAppliedHwZoom = meta.appliedHardwareZoom.coerceAtLeast(0.5f)
+            }
 
-            val syncedTsNs = alignTimestampToGyroClock(rawTsNs)
-            lastSensorTimestampNs = syncedTsNs
-            lastRollingShutterSkewNs = rollingSkewNs
+            currentGpuZoom = computeCurrentGpuZoom(profile, currentEffectiveZoom, lastFrameAppliedHwZoom)
 
-            // 1. Render live stabilized frame to Preview Surface
+            val syncedTsNs = alignTimestampToGyroClock(rawTsNs, profile)
+            val effectiveFov = computeEffectivePortraitFov(profile, streamSize, lastFrameAppliedHwZoom)
+
+            // Advance the C++ 2nd-order virtual gimbal STRICTLY ONCE per new camera sensor frame
+            nativeBridge.updateFrameState(
+                frameTimestampNs = syncedTsNs,
+                exposureTimeNs = exposureTimeNs,
+                rollingShutterSkewNs = rollingSkewNs,
+                fovPortraitHorizontalRad = effectiveFov.first,
+                isFrontCamera = profile.isFront,
+            )
+
+            // 1. Render live stabilized frame to Preview Surface (read-only mesh build)
             if (previewSurface != EGL14.EGL_NO_SURFACE) {
                 renderToSurface(
                     targetSurface = previewSurface,
                     viewportW = previewWidth,
                     viewportH = previewHeight,
-                    frameTsNs = syncedTsNs,
-                    rollingSkewNs = rollingSkewNs,
                     presentationTimeNs = null,
                 )
             }
 
-            // 2. Render identical stabilized frame to MediaCodec Encoder Surface (if recording)
+            // 2. Render identical stabilized frame to MediaCodec Encoder Surface (read-only mesh build)
             if (isRecording && encoderSurface != EGL14.EGL_NO_SURFACE) {
                 val nowElapsedNs = SystemClock.elapsedRealtimeNanos()
                 var ptsNs = (nowElapsedNs - recordStartElapsedNs).coerceAtLeast(0L)
@@ -396,8 +448,6 @@ class CameraGlRenderer(
                     targetSurface = encoderSurface,
                     viewportW = encoderWidth,
                     viewportH = encoderHeight,
-                    frameTsNs = syncedTsNs,
-                    rollingSkewNs = rollingSkewNs,
                     presentationTimeNs = ptsNs,
                 )
             }
@@ -406,14 +456,12 @@ class CameraGlRenderer(
         }
     }
 
-    private fun renderPreviewOnly(frameTsNs: Long, rollingSkewNs: Long) {
+    private fun renderPreviewOnly() {
         if (previewSurface == EGL14.EGL_NO_SURFACE) return
         renderToSurface(
             targetSurface = previewSurface,
             viewportW = previewWidth,
             viewportH = previewHeight,
-            frameTsNs = frameTsNs,
-            rollingSkewNs = rollingSkewNs,
             presentationTimeNs = null,
         )
     }
@@ -422,8 +470,6 @@ class CameraGlRenderer(
         targetSurface: EGLSurface,
         viewportW: Int,
         viewportH: Int,
-        frameTsNs: Long,
-        rollingSkewNs: Long,
         presentationTimeNs: Long?,
     ) {
         val core = eglCore ?: return
@@ -431,16 +477,14 @@ class CameraGlRenderer(
 
         val sensorPortraitAspect = computeSensorPortraitAspect(profile)
         val outputAspect = viewportW.toFloat() / viewportH.coerceAtLeast(1).toFloat()
+        val effectiveFov = computeEffectivePortraitFov(profile, streamSize, lastFrameAppliedHwZoom)
 
-        val telemetry = nativeBridge.computeFrameMesh(
-            frameTimestampNs = frameTsNs,
-            rollingShutterSkewNs = rollingSkewNs,
-            fovPortraitHorizontalRad = profile.fovPortraitHorizontalRad,
-            fovPortraitVerticalRad = profile.fovPortraitVerticalRad,
+        val telemetry = nativeBridge.buildFrameMesh(
+            fovPortraitHorizontalRad = effectiveFov.first,
+            fovPortraitVerticalRad = effectiveFov.second,
             sensorPortraitAspect = sensorPortraitAspect,
             outputAspect = outputAspect,
             gpuZoomFactor = currentGpuZoom,
-            isFrontCamera = profile.isFront,
         )
 
         core.makeCurrent(targetSurface)
@@ -508,15 +552,13 @@ class CameraGlRenderer(
 
             val sensorPortraitAspect = computeSensorPortraitAspect(profile)
             val outputAspect = w.toFloat() / h.toFloat()
-            nativeBridge.computeFrameMesh(
-                frameTimestampNs = lastSensorTimestampNs,
-                rollingShutterSkewNs = lastRollingShutterSkewNs,
-                fovPortraitHorizontalRad = profile.fovPortraitHorizontalRad,
-                fovPortraitVerticalRad = profile.fovPortraitVerticalRad,
+            val effectiveFov = computeEffectivePortraitFov(profile, streamSize, lastFrameAppliedHwZoom)
+            nativeBridge.buildFrameMesh(
+                fovPortraitHorizontalRad = effectiveFov.first,
+                fovPortraitVerticalRad = effectiveFov.second,
                 sensorPortraitAspect = sensorPortraitAspect,
                 outputAspect = outputAspect,
                 gpuZoomFactor = currentGpuZoom,
-                isFrontCamera = profile.isFront,
             )
 
             GLES20.glViewport(0, 0, w, h)
@@ -581,15 +623,80 @@ class CameraGlRenderer(
         }
     }
 
-    private fun alignTimestampToGyroClock(rawCameraTsNs: Long): Long {
+    private fun computeEffectivePortraitFov(
+        profile: CameraLensProfile,
+        activeStreamSize: Size,
+        appliedHwZoom: Float,
+    ): Pair<Float, Float> {
+        val sensorLandAspect = profile.sensorActiveAspect.coerceIn(0.5f, 3.0f)
+        val streamLandAspect = activeStreamSize.width.toFloat() / activeStreamSize.height.coerceAtLeast(1).toFloat()
+
+        // Account for sensor-to-stream aspect crop (e.g. 16:9 stream crops 25% of 4:3 sensor vertical FOV)
+        val landWScale: Float
+        val landHScale: Float
+        if (streamLandAspect > sensorLandAspect) {
+            landWScale = 1.0f
+            landHScale = (sensorLandAspect / streamLandAspect).coerceIn(0.25f, 1.0f)
+        } else {
+            landWScale = (streamLandAspect / sensorLandAspect).coerceIn(0.25f, 1.0f)
+            landHScale = 1.0f
+        }
+
+        val isRotated = profile.sensorOrientation == 90 || profile.sensorOrientation == 270
+        val portraitHScale = if (isRotated) landHScale else landWScale
+        val portraitVScale = if (isRotated) landWScale else landHScale
+
+        val safeHwZoom = appliedHwZoom.coerceAtLeast(1.0f).toDouble()
+        val tanHalfH = (tan(0.5 * profile.fovPortraitHorizontalRad.toDouble()) * portraitHScale) / safeHwZoom
+        val tanHalfV = (tan(0.5 * profile.fovPortraitVerticalRad.toDouble()) * portraitVScale) / safeHwZoom
+
+        val effFovH = (2.0 * atan(tanHalfH)).toFloat().coerceIn(0.05f, 2.4f)
+        val effFovV = (2.0 * atan(tanHalfV)).toFloat().coerceIn(0.05f, 2.4f)
+        return effFovH to effFovV
+    }
+
+    private fun computeCurrentGpuZoom(
+        profile: CameraLensProfile,
+        effectiveZoom: Float,
+        frameAppliedHwZoom: Float,
+    ): Float {
+        return if (profile.isAuxiliaryWide) {
+            (effectiveZoom / AUX_WIDE_BASE_ZOOM).coerceIn(1.0f, 3.0f)
+        } else {
+            (effectiveZoom / frameAppliedHwZoom.coerceAtLeast(1.0f)).coerceIn(1.0f, 6.0f)
+        }
+    }
+
+    private fun findMetadataForTimestamp(rawTsNs: Long): FrameSensorMetadata? {
+        metadataCache[rawTsNs]?.let { return it }
+        var best: FrameSensorMetadata? = null
+        var bestDelta = 2_500_000L
+        for (entry in metadataCache.values) {
+            val delta = abs(entry.timestampNs - rawTsNs)
+            if (delta < bestDelta) {
+                bestDelta = delta
+                best = entry
+            }
+        }
+        return best
+    }
+
+    private fun alignTimestampToGyroClock(rawCameraTsNs: Long, profile: CameraLensProfile): Long {
+        if (profile.timestampSourceRealtime) {
+            return rawCameraTsNs
+        }
         val gyroAnchor = latestGyroAnchorNs
         if (gyroAnchor <= 0L) return rawCameraTsNs
-        val diff = gyroAnchor - rawCameraTsNs
-        if (!hasClockDomainOffset && abs(diff) > 500_000_000L) {
-            clockDomainOffsetNs = diff
-            hasClockDomainOffset = true
+        // If timestamps are already within 250ms of CLOCK_BOOTTIME gyro, HAL emitted REALTIME directly
+        if (abs(gyroAnchor - rawCameraTsNs) < 250_000_000L) {
+            return rawCameraTsNs
         }
-        return if (hasClockDomainOffset) rawCameraTsNs + clockDomainOffsetNs else rawCameraTsNs
+        if (!hasBootMinusMonoOffset) {
+            // Exact OS clock conversion (CLOCK_BOOTTIME - CLOCK_MONOTONIC) with zero ISP latency error
+            bootMinusMonoOffsetNs = SystemClock.elapsedRealtimeNanos() - System.nanoTime()
+            hasBootMinusMonoOffset = true
+        }
+        return rawCameraTsNs + bootMinusMonoOffsetNs
     }
 
     private fun buildShaderProgram(vertexSrc: String, fragmentSrc: String): Int {

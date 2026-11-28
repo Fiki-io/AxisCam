@@ -121,18 +121,38 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeStepZoom(
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_engine_nativebridge_NativeEngineBridge_nativeComputeFrameMesh(
-    JNIEnv* env,
+Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
+    JNIEnv*,
     jclass,
     jlong handle,
     jlong frameTimestampNs,
+    jlong exposureTimeNs,
     jlong rollingShutterSkewNs,
+    jfloat fovPortraitHorizontalRad,
+    jboolean isFrontCamera
+) {
+    auto* engine = fromHandle(handle);
+    if (engine != nullptr) {
+        engine->stabilization.updateFrameState(
+            static_cast<int64_t>(frameTimestampNs),
+            static_cast<int64_t>(exposureTimeNs),
+            static_cast<int64_t>(rollingShutterSkewNs),
+            fovPortraitHorizontalRad,
+            isFrontCamera == JNI_TRUE
+        );
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_engine_nativebridge_NativeEngineBridge_nativeBuildFrameMesh(
+    JNIEnv* env,
+    jclass,
+    jlong handle,
     jfloat fovPortraitHorizontalRad,
     jfloat fovPortraitVerticalRad,
     jfloat sensorPortraitAspect,
     jfloat outputAspect,
     jfloat gpuZoomFactor,
-    jboolean isFrontCamera,
     jobject directVertexBuffer,
     jfloatArray outTelemetry
 ) {
@@ -145,15 +165,12 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeComputeFrameMesh(
         return;
     }
 
-    const auto res = engine->stabilization.computeFrameMesh(
-        static_cast<int64_t>(frameTimestampNs),
-        static_cast<int64_t>(rollingShutterSkewNs),
+    const auto res = engine->stabilization.buildFrameMesh(
         fovPortraitHorizontalRad,
         fovPortraitVerticalRad,
         sensorPortraitAspect,
         outputAspect,
         gpuZoomFactor,
-        isFrontCamera == JNI_TRUE,
         vertexPtr
     );
 

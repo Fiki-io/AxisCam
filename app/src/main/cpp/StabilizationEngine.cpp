@@ -58,7 +58,6 @@ bool projectRowCorners(
 }
 
 Quat mirrorCorrectionForFrontCamera(const Quat& q) {
-    // Front camera views along +Z with mirrored horizontal display preview.
     return {q.w, -q.x, q.y, -q.z};
 }
 
@@ -74,10 +73,19 @@ void StabilizationEngine::reset() {
     ringCount_ = 0;
     lastGyroTsNs_ = 0;
     integratedOrientation_ = Quat::identity();
+    stage1Orientation_ = Quat::identity();
     smoothedOrientation_ = Quat::identity();
     lastFrameTsNs_ = 0;
     hasSmoothedInit_ = false;
+    sustainedWx_ = 0.0;
+    sustainedWy_ = 0.0;
+    sustainedWz_ = 0.0;
     smoothedHorizonRollRad_ = 0.0;
+    cachedHorizonRollDeg_ = 0.0f;
+    hasCachedFrame_ = false;
+    for (auto& q : cachedRowCorrections_) {
+        q = Quat::identity();
+    }
 }
 
 void StabilizationEngine::setMode(int mode) {
@@ -86,6 +94,7 @@ void StabilizationEngine::setMode(int mode) {
     if (mode_ != clamped) {
         mode_ = clamped;
         hasSmoothedInit_ = false;
+        hasCachedFrame_ = false;
     }
 }
 
@@ -129,12 +138,18 @@ void StabilizationEngine::pushGyro(int64_t timestampNs, float wx, float wy, floa
         if (dtSec > 0.0 && dtSec < 0.25) {
             const Quat dq = Quat::fromAngularVelocity(cx, cy, cz, dtSec);
             integratedOrientation_ = Quat::multiply(integratedOrientation_, dq).normalized();
+
+            // Vector low-pass filter on angular velocity:
+            // oscillatory hand-shake cancels to ~0, while deliberate panning builds magnitude.
+            const double velAlpha = 1.0 - std::exp(-dtSec / kSustainedOmegaTauSec);
+            sustainedWx_ += velAlpha * (cx - sustainedWx_);
+            sustainedWy_ += velAlpha * (cy - sustainedWy_);
+            sustainedWz_ += velAlpha * (cz - sustainedWz_);
         }
     }
     lastGyroTsNs_ = timestampNs;
 
-    const double corrSpeed = std::sqrt(cx * cx + cy * cy + cz * cz);
-    ring_[ringHead_] = {timestampNs, integratedOrientation_, corrSpeed};
+    ring_[ringHead_] = {timestampNs, integratedOrientation_, cx, cy, cz};
     ringHead_ = (ringHead_ + 1) % kImuRingCapacity;
     if (ringCount_ < kImuRingCapacity) {
         ++ringCount_;
@@ -156,9 +171,8 @@ void StabilizationEngine::pushGravity(int64_t timestampNs, float gx, float gy, f
     }
 }
 
-Quat StabilizationEngine::sampleOrientationAt(int64_t timestampNs, double& outAngularSpeed) const {
+Quat StabilizationEngine::sampleOrientationAt(int64_t timestampNs) const {
     if (ringCount_ == 0) {
-        outAngularSpeed = 0.0;
         return Quat::identity();
     }
 
@@ -166,15 +180,12 @@ Quat StabilizationEngine::sampleOrientationAt(int64_t timestampNs, double& outAn
     const int oldestIdx = (ringHead_ - ringCount_ + kImuRingCapacity) % kImuRingCapacity;
 
     if (timestampNs >= ring_[latestIdx].timestampNs) {
-        outAngularSpeed = ring_[latestIdx].angularSpeed;
         return ring_[latestIdx].orientation;
     }
     if (timestampNs <= ring_[oldestIdx].timestampNs) {
-        outAngularSpeed = ring_[oldestIdx].angularSpeed;
         return ring_[oldestIdx].orientation;
     }
 
-    // Binary search in ring order [0 .. ringCount_-1]
     int lo = 0;
     int hi = ringCount_ - 1;
     while (lo + 1 < hi) {
@@ -192,88 +203,36 @@ Quat StabilizationEngine::sampleOrientationAt(int64_t timestampNs, double& outAn
     const auto& a = ring_[idxA];
     const auto& b = ring_[idxB];
     const int64_t span = b.timestampNs - a.timestampNs;
-    const double t = (span > 0) ? clampDouble(static_cast<double>(timestampNs - a.timestampNs) / span, 0.0, 1.0) : 0.0;
+    const double t = (span > 0)
+        ? clampDouble(static_cast<double>(timestampNs - a.timestampNs) / span, 0.0, 1.0)
+        : 0.0;
 
-    outAngularSpeed = a.angularSpeed * (1.0 - t) + b.angularSpeed * t;
     return Quat::slerp(a.orientation, b.orientation, t);
 }
 
-double StabilizationEngine::computeAdaptiveAlpha(double dtSec, double angularSpeed, double baseTauSec) const {
+double StabilizationEngine::computeAdaptiveAlpha(double dtSec, double sustainedPanSpeed, double baseTauSec) const {
     const double panT = clampDouble(
-        (angularSpeed - kPanVelocityKneeRadPerSec) /
+        (sustainedPanSpeed - kPanVelocityKneeRadPerSec) /
         (kPanVelocityMaxRadPerSec - kPanVelocityKneeRadPerSec),
         0.0,
         1.0
     );
-    // Smoothstep transition from firm virtual gimbal to responsive panning
+    // Smooth cubic ease: stays heavy during shakes/walking, loosens gradually on intentional pans
     const double smoothPan = panT * panT * (3.0 - 2.0 * panT);
     const double effectiveTau = baseTauSec * (1.0 - smoothPan) + kMinAdaptiveTauSec * smoothPan;
-    return 1.0 - std::exp(-dtSec / std::max(0.01, effectiveTau));
+    return 1.0 - std::exp(-dtSec / std::max(0.02, effectiveTau));
 }
 
-FrameMeshResult StabilizationEngine::computeFrameMesh(
+void StabilizationEngine::updateFrameState(
     int64_t frameTimestampNs,
+    int64_t exposureTimeNs,
     int64_t rollingShutterSkewNs,
     float fovPortraitHorizontalRad,
-    float fovPortraitVerticalRad,
-    float sensorPortraitAspect,
-    float outputAspect,
-    float gpuZoomFactor,
-    bool isFrontCamera,
-    float* outVertexBuffer
+    bool isFrontCamera
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    FrameMeshResult result{};
-    const float safeZoom = std::max(1.0f, gpuZoomFactor);
-    const float safeSensorAspect = std::max(0.2f, sensorPortraitAspect);
-    const float safeOutputAspect = std::max(0.2f, outputAspect);
-
-    float baseCrop = kCropOff;
-    double baseTau = 0.0;
-    bool enableRollingShutter = false;
-    bool enableHorizonLock = false;
-
-    switch (mode_) {
-        case kModeStandard:
-            baseCrop = kCropStandard;
-            baseTau = kStandardBaseTauSec;
-            break;
-        case kModeUltra:
-            baseCrop = kCropUltra;
-            baseTau = kUltraBaseTauSec;
-            enableRollingShutter = true;
-            break;
-        case kModeHorizon:
-            baseCrop = kCropHorizon;
-            baseTau = kHorizonBaseTauSec;
-            enableRollingShutter = true;
-            enableHorizonLock = true;
-            break;
-        case kModeOff:
-        default:
-            baseCrop = kCropOff;
-            break;
-    }
-
-    // Center-crop scale from sensor portrait aspect to output aspect
-    double aspectScaleX = 1.0;
-    double aspectScaleY = 1.0;
-    if (safeSensorAspect > safeOutputAspect) {
-        // Sensor is wider than output (e.g., Open-Gate 3:4 -> 9:16): extra horizontal margin!
-        aspectScaleX = static_cast<double>(safeOutputAspect / safeSensorAspect);
-    } else if (safeSensorAspect < safeOutputAspect) {
-        // Sensor is taller than output: extra vertical margin
-        aspectScaleY = static_cast<double>(safeSensorAspect / safeOutputAspect);
-    }
-
-    const double totalZoom = static_cast<double>(baseCrop) * static_cast<double>(safeZoom);
-    const double scaleX = aspectScaleX / totalZoom;
-    const double scaleY = aspectScaleY / totalZoom;
-
-    result.effectiveCropScale = static_cast<float>(totalZoom);
-
-    // Compute live horizon tilt from gravity sensor (for UI indicator and Horizon Lock)
+    // Update live horizon tilt indicator from gravity sensor
     double currentHorizonRollRad = 0.0;
     double horizonWeight = 0.0;
     if (hasGravity_) {
@@ -288,11 +247,162 @@ FrameMeshResult StabilizationEngine::computeFrameMesh(
             );
         }
     }
-    smoothedHorizonRollRad_ = smoothedHorizonRollRad_ * 0.72 + currentHorizonRollRad * 0.28;
-    result.horizonRollDeg = static_cast<float>(smoothedHorizonRollRad_ * kRadToDeg);
+    smoothedHorizonRollRad_ = smoothedHorizonRollRad_ * 0.78 + currentHorizonRollRad * 0.22;
+    cachedHorizonRollDeg_ = static_cast<float>(smoothedHorizonRollRad_ * kRadToDeg);
 
-    // Fast path when stabilization is OFF or no IMU samples exist
     if (mode_ == kModeOff || ringCount_ == 0) {
+        hasCachedFrame_ = false;
+        return;
+    }
+
+    // Ignore duplicate timestamps so gimbal never double-steps on the same sensor frame
+    if (hasSmoothedInit_ && frameTimestampNs <= lastFrameTsNs_) {
+        return;
+    }
+
+    double baseTau = kUltraBaseTauSec;
+    double baseCrop = kCropUltra;
+    bool enableRollingShutter = false;
+    bool enableHorizonLock = false;
+
+    switch (mode_) {
+        case kModeStandard:
+            baseTau = kStandardBaseTauSec;
+            baseCrop = kCropStandard;
+            break;
+        case kModeUltra:
+            baseTau = kUltraBaseTauSec;
+            baseCrop = kCropUltra;
+            enableRollingShutter = true;
+            break;
+        case kModeHorizon:
+            baseTau = kHorizonBaseTauSec;
+            baseCrop = kCropHorizon;
+            enableRollingShutter = true;
+            enableHorizonLock = true;
+            break;
+        default:
+            break;
+    }
+
+    const int64_t safeExposureNs = (exposureTimeNs > 100000LL && exposureTimeNs < 100000000LL)
+        ? exposureTimeNs
+        : 10000000LL;
+    const int64_t skewNs = (rollingShutterSkewNs > 1000000LL && rollingShutterSkewNs < 80000000LL)
+        ? rollingShutterSkewNs
+        : kDefaultRollingShutterNs;
+
+    // SENSOR_TIMESTAMP marks start of exposure of row 0; add half exposure + half readout skew for mid-frame photon center
+    const int64_t exposureHalfNs = safeExposureNs / 2;
+    const int64_t midFrameTsNs = frameTimestampNs + exposureHalfNs + (skewNs / 2);
+    const Quat qMidMeasured = sampleOrientationAt(midFrameTsNs);
+    cachedMidMeasured_ = qMidMeasured;
+
+    double dtSec = 1.0 / 30.0;
+    if (lastFrameTsNs_ > 0 && frameTimestampNs > lastFrameTsNs_) {
+        dtSec = clampDouble(static_cast<double>(frameTimestampNs - lastFrameTsNs_) * 1e-9, 0.008, 0.12);
+    }
+    lastFrameTsNs_ = frameTimestampNs;
+
+    const double sustainedPanSpeed = std::sqrt(
+        sustainedWx_ * sustainedWx_ +
+        sustainedWy_ * sustainedWy_ +
+        sustainedWz_ * sustainedWz_
+    );
+
+    if (!hasSmoothedInit_) {
+        stage1Orientation_ = qMidMeasured;
+        smoothedOrientation_ = qMidMeasured;
+        hasSmoothedInit_ = true;
+    } else {
+        // 2nd-order cascaded slerp creates authentic weighted gimbal inertia (smooth start & heavy glide)
+        const double alpha1 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, baseTau * 0.62);
+        const double alpha2 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, baseTau);
+        stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, alpha1);
+        smoothedOrientation_ = Quat::slerp(smoothedOrientation_, stage1Orientation_, alpha2);
+
+        // Soft angular cone ceiling: prevents gimbal wind-up when panning beyond crop margin
+        // so stops feel heavy and clean without rubber-band snap or edge jitter
+        const double tanHalfH = std::tan(0.5 * clampDouble(fovPortraitHorizontalRad, 0.12, 2.4));
+        const double marginAngleRad = std::atan((1.0 - (1.0 / baseCrop)) * tanHalfH);
+        const double maxConeRad = std::max(0.035, marginAngleRad * 1.12);
+
+        const Quat qErr = Quat::multiply(qMidMeasured.conjugate(), smoothedOrientation_).normalized();
+        const double errAngleRad = 2.0 * std::acos(clampDouble(std::fabs(qErr.w), 0.0, 1.0));
+        if (errAngleRad > maxConeRad) {
+            const double excessRatio = clampDouble((errAngleRad - maxConeRad) / errAngleRad, 0.0, 0.85);
+            smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qMidMeasured, excessRatio);
+            stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, excessRatio * 0.75);
+        }
+    }
+
+    const Quat qHorizonRoll = enableHorizonLock
+        ? Quat::fromAxisAngle(0.0, 0.0, 1.0, -smoothedHorizonRollRad_ * horizonWeight)
+        : Quat::identity();
+
+    for (int r = 0; r < kMeshRows; ++r) {
+        const double rowRatio = static_cast<double>(r) / static_cast<double>(kMeshStrips);
+        Quat qRowMeasured = qMidMeasured;
+        if (enableRollingShutter) {
+            const int64_t rowTsNs = frameTimestampNs + exposureHalfNs +
+                static_cast<int64_t>(rowRatio * static_cast<double>(skewNs));
+            qRowMeasured = sampleOrientationAt(rowTsNs);
+        }
+
+        // Camera correction rotation: d_cam = qMeasured^-1 * qSmoothed * d_virt
+        Quat qCorr = Quat::multiply(qRowMeasured.conjugate(), smoothedOrientation_).normalized();
+        if (enableHorizonLock) {
+            qCorr = Quat::multiply(qCorr, qHorizonRoll).normalized();
+        }
+        if (isFrontCamera) {
+            qCorr = mirrorCorrectionForFrontCamera(qCorr);
+        }
+        cachedRowCorrections_[r] = qCorr;
+    }
+
+    hasCachedFrame_ = true;
+}
+
+FrameMeshResult StabilizationEngine::buildFrameMesh(
+    float fovPortraitHorizontalRad,
+    float fovPortraitVerticalRad,
+    float sensorPortraitAspect,
+    float outputAspect,
+    float gpuZoomFactor,
+    float* outVertexBuffer
+) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    FrameMeshResult result{};
+    result.horizonRollDeg = cachedHorizonRollDeg_;
+
+    const float safeZoom = std::max(1.0f, gpuZoomFactor);
+    const float safeSensorAspect = std::max(0.2f, sensorPortraitAspect);
+    const float safeOutputAspect = std::max(0.2f, outputAspect);
+
+    float baseCrop = kCropOff;
+    switch (mode_) {
+        case kModeStandard: baseCrop = kCropStandard; break;
+        case kModeUltra:    baseCrop = kCropUltra; break;
+        case kModeHorizon:  baseCrop = kCropHorizon; break;
+        case kModeOff:
+        default:            baseCrop = kCropOff; break;
+    }
+
+    double aspectScaleX = 1.0;
+    double aspectScaleY = 1.0;
+    if (safeSensorAspect > safeOutputAspect) {
+        aspectScaleX = static_cast<double>(safeOutputAspect / safeSensorAspect);
+    } else if (safeSensorAspect < safeOutputAspect) {
+        aspectScaleY = static_cast<double>(safeSensorAspect / safeOutputAspect);
+    }
+
+    const double totalZoom = static_cast<double>(baseCrop) * static_cast<double>(safeZoom);
+    const double scaleX = aspectScaleX / totalZoom;
+    const double scaleY = aspectScaleY / totalZoom;
+    result.effectiveCropScale = static_cast<float>(totalZoom);
+
+    if (mode_ == kModeOff || !hasCachedFrame_) {
         for (int r = 0; r < kMeshRows; ++r) {
             const float ny = 1.0f - 2.0f * (static_cast<float>(r) / static_cast<float>(kMeshStrips));
             const float uL = static_cast<float>(clampDouble(0.5 * (1.0 - scaleX), kUvMinBound, kUvMaxBound));
@@ -314,66 +424,15 @@ FrameMeshResult StabilizationEngine::computeFrameMesh(
         return result;
     }
 
-    const int64_t skewNs = (rollingShutterSkewNs > 1000000LL && rollingShutterSkewNs < 80000000LL)
-        ? rollingShutterSkewNs
-        : kDefaultRollingShutterNs;
+    const double tanHalfFovX = std::tan(0.5 * clampDouble(fovPortraitHorizontalRad, 0.05, 2.4));
+    const double tanHalfFovY = std::tan(0.5 * clampDouble(fovPortraitVerticalRad, 0.05, 2.4));
 
-    // Anchor timestamp at mid-frame readout
-    const int64_t midFrameTsNs = frameTimestampNs + (skewNs / 2);
-    double midAngularSpeed = 0.0;
-    const Quat qMidMeasured = sampleOrientationAt(midFrameTsNs, midAngularSpeed);
-
-    double dtSec = 1.0 / 30.0;
-    if (lastFrameTsNs_ > 0 && frameTimestampNs > lastFrameTsNs_) {
-        dtSec = clampDouble(static_cast<double>(frameTimestampNs - lastFrameTsNs_) * 1e-9, 0.005, 0.15);
-    }
-    lastFrameTsNs_ = frameTimestampNs;
-
-    if (!hasSmoothedInit_) {
-        smoothedOrientation_ = qMidMeasured;
-        hasSmoothedInit_ = true;
-    } else {
-        const double alpha = computeAdaptiveAlpha(dtSec, midAngularSpeed, baseTau);
-        smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qMidMeasured, alpha);
-    }
-
-    const double tanHalfFovX = std::tan(0.5 * clampDouble(fovPortraitHorizontalRad, 0.25, 2.4));
-    const double tanHalfFovY = std::tan(0.5 * clampDouble(fovPortraitVerticalRad, 0.25, 2.4));
-
-    // Precompute per-row raw correction quaternions (with rolling shutter readout offset)
-    std::array<Quat, kMeshRows> rowCorrections{};
-    const Quat qHorizonRoll = enableHorizonLock
-        ? Quat::fromAxisAngle(0.0, 0.0, 1.0, -smoothedHorizonRollRad_ * horizonWeight)
-        : Quat::identity();
-
-    for (int r = 0; r < kMeshRows; ++r) {
-        const double rowRatio = static_cast<double>(r) / static_cast<double>(kMeshStrips);
-        Quat qRowMeasured = qMidMeasured;
-        if (enableRollingShutter) {
-            const int64_t rowTsNs = frameTimestampNs + static_cast<int64_t>(rowRatio * static_cast<double>(skewNs));
-            double unusedSpeed = 0.0;
-            qRowMeasured = sampleOrientationAt(rowTsNs, unusedSpeed);
-        }
-
-        // Camera correction rotation: d_cam = qMeasured^-1 * qSmoothed * d_virt
-        Quat qCorr = Quat::multiply(qRowMeasured.conjugate(), smoothedOrientation_).normalized();
-        if (enableHorizonLock) {
-            // Apply horizon roll lock in output virtual camera plane
-            qCorr = Quat::multiply(qCorr, qHorizonRoll).normalized();
-        }
-        if (isFrontCamera) {
-            qCorr = mirrorCorrectionForFrontCamera(qCorr);
-        }
-        rowCorrections[r] = qCorr;
-    }
-
-    // Soft Boundary Clamping: find largest alpha in [0, 1] so ALL 25 rows stay strictly inside UV bounds
     auto checkAllRows = [&](double alpha) -> bool {
         for (int r = 0; r < kMeshRows; ++r) {
             const double ny = 1.0 - 2.0 * (static_cast<double>(r) / static_cast<double>(kMeshStrips));
             const Quat qTest = (alpha >= 0.999)
-                ? rowCorrections[r]
-                : Quat::slerp(Quat::identity(), rowCorrections[r], alpha);
+                ? cachedRowCorrections_[r]
+                : Quat::slerp(Quat::identity(), cachedRowCorrections_[r], alpha);
             double uL, vL, uR, vR;
             if (!projectRowCorners(qTest, ny, tanHalfFovX, tanHalfFovY, scaleX, scaleY, uL, vL, uR, vR)) {
                 return false;
@@ -395,18 +454,15 @@ FrameMeshResult StabilizationEngine::computeFrameMesh(
             }
         }
         validAlpha = lo;
-        // Pull smoothed orientation slightly toward measured so it recovers gently after hitting limit
-        smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qMidMeasured, (1.0 - validAlpha) * 0.35);
     }
 
     result.clampRatio = static_cast<float>(validAlpha);
 
-    // Emit final packed vertex buffer (25 rows x 2 vertices = 50 vertices)
     for (int r = 0; r < kMeshRows; ++r) {
         const float ny = 1.0f - 2.0f * (static_cast<float>(r) / static_cast<float>(kMeshStrips));
         const Quat qFinal = (validAlpha >= 0.999)
-            ? rowCorrections[r]
-            : Quat::slerp(Quat::identity(), rowCorrections[r], validAlpha);
+            ? cachedRowCorrections_[r]
+            : Quat::slerp(Quat::identity(), cachedRowCorrections_[r], validAlpha);
 
         double uL = 0.0, vL = 0.0, uR = 1.0, vR = 0.0;
         projectRowCorners(qFinal, static_cast<double>(ny), tanHalfFovX, tanHalfFovY, scaleX, scaleY, uL, vL, uR, vR);

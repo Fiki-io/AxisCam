@@ -163,6 +163,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ((prevMode == StabilizationMode.OFF) != (mode == StabilizationMode.OFF)))
         if (needsReopen) {
             openActiveCameraIfReady()
+        } else {
+            // Immediately toggle Hardware OIS OFF/ON and scene mode on the active session
+            camera2Controller?.setStabilizationMode(mode)
         }
     }
 
@@ -330,6 +333,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraManager = cameraManager,
                 onFrameMetadata = { meta -> renderer.submitFrameMetadata(meta) },
                 onAppliedHardwareZoom = { appliedHw -> bridge.setAppliedHardwareZoom(appliedHw) },
+                onSessionConfigured = { configuredProfile, configuredSize ->
+                    renderer.onNewSessionConfigured(configuredProfile, configuredSize)
+                },
                 onError = { message ->
                     val current = activeProfile
                     if (current != null && current.isAuxiliaryWide && rearMainProfile != null) {
@@ -441,15 +447,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val profile = activeProfile ?: return
         val state = _uiState.value
 
-        // Calculate exact lossless GPU oversampling zoom ceiling from stream resolution vs output resolution
+        // Keep generous GPU zoom ceiling so 1x..1.85x zoom stays 100% zero-latency GPU
+        // (leveraging 4K oversampled stream on 1080p) before handing off smoothly to Camera2 HAL zoom
         val streamShort = minOf(activeStreamSize.width, activeStreamSize.height).toFloat()
         val outputShort = state.resolutionPreset.shortWidth.toFloat()
         val baseCrop = bridge.getBaseCropScale().coerceAtLeast(1.0f)
         val rawOversampleRatio = (streamShort / (outputShort * baseCrop)).coerceIn(1.0f, 2.2f)
         val losslessGpuCeiling = if (state.captureMode == CaptureMode.VIDEO) {
-            rawOversampleRatio.coerceAtLeast(1.25f)
+            when (state.resolutionPreset) {
+                VideoResolutionPreset.FHD_1080P -> maxOf(rawOversampleRatio, 1.85f)
+                VideoResolutionPreset.QHD_2K -> maxOf(rawOversampleRatio, 1.50f)
+                VideoResolutionPreset.UHD_4K -> maxOf(rawOversampleRatio, 1.25f)
+            }
         } else {
-            1.65f
+            1.85f
         }
 
         val effectiveMinZoom = if (!state.isFrontCamera && rearAuxWideProfile != null) {

@@ -34,6 +34,7 @@ class Camera2Controller(
     private val cameraManager: CameraManager,
     private val onFrameMetadata: (FrameSensorMetadata) -> Unit,
     private val onAppliedHardwareZoom: (Float) -> Unit,
+    private val onSessionConfigured: (CameraLensProfile, Size) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private val cameraThread = HandlerThread("AxisCameraThread").apply { start() }
@@ -47,6 +48,7 @@ class Camera2Controller(
     private var targetSurface: Surface? = null
 
     private var activeProfile: CameraLensProfile? = null
+    private var activeStreamSize: Size = Size(1920, 1080)
     private var activeArraySize: Rect? = null
 
     @Volatile private var currentCaptureMode = CaptureMode.VIDEO
@@ -67,24 +69,25 @@ class Camera2Controller(
             result: TotalCaptureResult,
         ) {
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-            val skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 12_000_000L
-            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_000_000L
+            val skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 11_000_000L
+            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L
             val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: 4.94f
+            val appliedHwZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: currentHardwareZoom
+            } else {
+                currentHardwareZoom
+            }.coerceAtLeast(0.5f)
+
             onFrameMetadata(
                 FrameSensorMetadata(
                     timestampNs = ts,
                     rollingShutterSkewNs = skew,
                     exposureTimeNs = exposure,
                     focalLengthMm = focal,
+                    appliedHardwareZoom = appliedHwZoom,
                 ),
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                result.get(CaptureResult.CONTROL_ZOOM_RATIO)?.let { applied ->
-                    onAppliedHardwareZoom(applied)
-                }
-            } else {
-                onAppliedHardwareZoom(currentHardwareZoom)
-            }
+            onAppliedHardwareZoom(appliedHwZoom)
         }
     }
 
@@ -117,6 +120,7 @@ class Camera2Controller(
             } else {
                 profile.best16x9StreamSize
             }
+            activeStreamSize = streamSize
             surfaceTexture.setDefaultBufferSize(streamSize.width, streamSize.height)
             onStreamConfigured(streamSize)
 
@@ -176,6 +180,14 @@ class Camera2Controller(
         if (isReleased) return
         cameraHandler.post {
             currentFlashMode = mode
+            updateRepeatingRequestLocked()
+        }
+    }
+
+    fun setStabilizationMode(mode: StabilizationMode) {
+        if (isReleased) return
+        cameraHandler.post {
+            currentStabilizationMode = mode
             updateRepeatingRequestLocked()
         }
     }
@@ -344,6 +356,7 @@ class Camera2Controller(
                         val builder = device.createCaptureRequest(template)
                         builder.addTarget(previewTarget)
                         previewBuilder = builder
+                        onSessionConfigured(profile, activeStreamSize)
                         updateRepeatingRequestLocked()
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed starting repeating request", e)
@@ -394,12 +407,17 @@ class Camera2Controller(
     ) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
-        // Force Hardware OIS ON whenever available (disabled by default in many third-party apps)
+        // Coordinate Hardware OIS vs C++ Gyro EIS:
+        // - In OFF mode: enable OIS for pure optical stabilization without crop.
+        // - In STANDARD/ULTRA/HORIZON: center-lock OIS OFF so optical lens shift does NOT fight
+        //   or double-compensate our IMU 3D homography (eliminates "glitter"/micro-jitter).
         if (profile.supportsOis) {
-            builder.set(
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
-            )
+            val oisMode = if (currentStabilizationMode == StabilizationMode.OFF) {
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+            } else {
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            }
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
         }
         // Keep HAL EIS OFF so our C++ 3D Homography + Rolling Shutter engine owns EIS cleanly
         builder.set(
@@ -412,6 +430,8 @@ class Camera2Controller(
             (currentStabilizationMode == StabilizationMode.ULTRA || currentStabilizationMode == StabilizationMode.HORIZON)
         ) {
             builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_ACTION)
+        } else {
+            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
         }
 
         // Continuous autofocus tuned for mode

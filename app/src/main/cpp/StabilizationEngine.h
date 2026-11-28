@@ -13,7 +13,9 @@ namespace axiscam {
 struct GyroSample {
     int64_t timestampNs = 0;
     Quat orientation = Quat::identity();
-    double angularSpeed = 0.0;
+    double wx = 0.0;
+    double wy = 0.0;
+    double wz = 0.0;
 };
 
 struct FrameMeshResult {
@@ -34,21 +36,30 @@ public:
     void pushGyro(int64_t timestampNs, float wx, float wy, float wz);
     void pushGravity(int64_t timestampNs, float gx, float gy, float gz);
 
-    FrameMeshResult computeFrameMesh(
+    // Must be called STRICTLY ONCE per new camera frame (on updateTexImage).
+    // Advances the 2nd-order weighted virtual gimbal and caches per-row corrections.
+    void updateFrameState(
         int64_t frameTimestampNs,
+        int64_t exposureTimeNs,
         int64_t rollingShutterSkewNs,
+        float fovPortraitHorizontalRad,
+        bool isFrontCamera
+    );
+
+    // Pure, read-only mesh builder safe to call multiple times per camera frame
+    // (preview, encoder, FBO photo, and 144Hz Choreographer smooth zoom redraws).
+    FrameMeshResult buildFrameMesh(
         float fovPortraitHorizontalRad,
         float fovPortraitVerticalRad,
         float sensorPortraitAspect,
         float outputAspect,
         float gpuZoomFactor,
-        bool isFrontCamera,
         float* outVertexBuffer
-    );
+    ) const;
 
 private:
-    Quat sampleOrientationAt(int64_t timestampNs, double& outAngularSpeed) const;
-    double computeAdaptiveAlpha(double dtSec, double angularSpeed, double baseTauSec) const;
+    Quat sampleOrientationAt(int64_t timestampNs) const;
+    double computeAdaptiveAlpha(double dtSec, double sustainedPanSpeed, double baseTauSec) const;
 
     mutable std::mutex mutex_;
     std::array<GyroSample, kImuRingCapacity> ring_{};
@@ -57,9 +68,17 @@ private:
 
     int64_t lastGyroTsNs_ = 0;
     Quat integratedOrientation_ = Quat::identity();
+
+    // Two-stage cascade (2nd-order heavy inertia) virtual gimbal state
+    Quat stage1Orientation_ = Quat::identity();
     Quat smoothedOrientation_ = Quat::identity();
     int64_t lastFrameTsNs_ = 0;
     bool hasSmoothedInit_ = false;
+
+    // Sustained-pan low-pass angular velocity vector (rejects oscillatory hand shake)
+    double sustainedWx_ = 0.0;
+    double sustainedWy_ = 0.0;
+    double sustainedWz_ = 0.0;
 
     double biasX_ = 0.0;
     double biasY_ = 0.0;
@@ -71,7 +90,13 @@ private:
     bool hasGravity_ = false;
     double smoothedHorizonRollRad_ = 0.0;
 
-    int mode_ = kModeStandard;
+    // Cached per-row correction quaternions for the current camera frame
+    std::array<Quat, kMeshRows> cachedRowCorrections_{};
+    Quat cachedMidMeasured_ = Quat::identity();
+    bool hasCachedFrame_ = false;
+    float cachedHorizonRollDeg_ = 0.0f;
+
+    int mode_ = kModeUltra;
 };
 
 } // namespace axiscam

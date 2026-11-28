@@ -86,6 +86,19 @@ class CameraCapabilityScanner(
             val fovPortraitH = if (isRotated) landscapeVerticalFovRad else landscapeHorizontalFovRad
             val fovPortraitV = if (isRotated) landscapeHorizontalFovRad else landscapeVerticalFovRad
 
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val sensorActiveAspect = when {
+                physicalSize != null && physicalSize.width > 0.1f && physicalSize.height > 0.1f ->
+                    physicalSize.width / physicalSize.height
+                activeArray != null && activeArray.width() > 0 && activeArray.height() > 0 ->
+                    activeArray.width().toFloat() / activeArray.height().toFloat()
+                else -> 4f / 3f
+            }
+
+            val timestampSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            val timestampSourceRealtime =
+                timestampSource == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+
             // Detect genuine ultrawide lens if probed as auxiliary (wider than ~85 deg diagonal/horizontal)
             val isWideAux = isAuxiliaryCandidate && landscapeHorizontalFovRad > 1.45f
 
@@ -153,6 +166,8 @@ class CameraCapabilityScanner(
                 maxZoom = maxZoom,
                 fovPortraitHorizontalRad = fovPortraitH,
                 fovPortraitVerticalRad = fovPortraitV,
+                sensorActiveAspect = sensorActiveAspect,
+                timestampSourceRealtime = timestampSourceRealtime,
                 exposureCompRange = aeCompRange,
                 exposureCompStep = aeCompStep,
                 supportedFps = supportedFps,

@@ -85,7 +85,7 @@ ZoomStepResult ZoomSpringEngine::step(float dtSec) {
 
     const double safeAppliedHw = std::max(1.0, appliedHardwareZoom_);
     double gpuZoom = (effectiveZoom >= 1.0) ? (effectiveZoom / safeAppliedHw) : 1.0;
-    gpuZoom = std::max(1.0, std::min(maxLosslessGpuZoom_ * 1.5, gpuZoom));
+    gpuZoom = std::max(1.0, std::min(6.0, gpuZoom));
 
     return {
         static_cast<float>(effectiveZoom),

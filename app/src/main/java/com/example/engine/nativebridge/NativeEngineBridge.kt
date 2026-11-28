@@ -97,30 +97,44 @@ class NativeEngineBridge : Closeable {
         )
     }
 
-    fun computeFrameMesh(
+    fun updateFrameState(
         frameTimestampNs: Long,
+        exposureTimeNs: Long,
         rollingShutterSkewNs: Long,
+        fovPortraitHorizontalRad: Float,
+        isFrontCamera: Boolean,
+    ) {
+        val h = handle.get()
+        if (h != 0L) {
+            nativeUpdateFrameState(
+                h,
+                frameTimestampNs,
+                exposureTimeNs,
+                rollingShutterSkewNs,
+                fovPortraitHorizontalRad,
+                isFrontCamera,
+            )
+        }
+    }
+
+    fun buildFrameMesh(
         fovPortraitHorizontalRad: Float,
         fovPortraitVerticalRad: Float,
         sensorPortraitAspect: Float,
         outputAspect: Float,
         gpuZoomFactor: Float,
-        isFrontCamera: Boolean,
     ): MeshTelemetry {
         val h = handle.get()
         if (h == 0L) {
             return MeshTelemetry(0f, 1f, 1f)
         }
-        nativeComputeFrameMesh(
+        nativeBuildFrameMesh(
             h,
-            frameTimestampNs,
-            rollingShutterSkewNs,
             fovPortraitHorizontalRad,
             fovPortraitVerticalRad,
             sensorPortraitAspect,
             outputAspect,
             gpuZoomFactor,
-            isFrontCamera,
             meshByteBuffer,
             telemetryScratch,
         )
@@ -155,16 +169,21 @@ class NativeEngineBridge : Closeable {
         @JvmStatic private external fun nativeSetZoomTarget(handle: Long, targetZoom: Float, immediate: Boolean)
         @JvmStatic private external fun nativeSetAppliedHardwareZoom(handle: Long, appliedHwZoom: Float)
         @JvmStatic private external fun nativeStepZoom(handle: Long, dtSec: Float, outValues: FloatArray)
-        @JvmStatic private external fun nativeComputeFrameMesh(
+        @JvmStatic private external fun nativeUpdateFrameState(
             handle: Long,
             frameTimestampNs: Long,
+            exposureTimeNs: Long,
             rollingShutterSkewNs: Long,
+            fovPortraitHorizontalRad: Float,
+            isFrontCamera: Boolean,
+        )
+        @JvmStatic private external fun nativeBuildFrameMesh(
+            handle: Long,
             fovPortraitHorizontalRad: Float,
             fovPortraitVerticalRad: Float,
             sensorPortraitAspect: Float,
             outputAspect: Float,
             gpuZoomFactor: Float,
-            isFrontCamera: Boolean,
             directVertexBuffer: ByteBuffer,
             outTelemetry: FloatArray,
         )
