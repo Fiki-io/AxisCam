@@ -39,7 +39,12 @@ class ImuSensorController(
         isRunning = true
 
         gyroSensor?.let { sensor ->
-            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
+            try {
+                sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_FASTEST, handler)
+            } catch (e: SecurityException) {
+                android.util.Log.w(TAG, "High sampling rate denied; falling back to 200Hz: ${e.message}")
+                sensorManager.registerListener(this, sensor, FALLBACK_GYRO_PERIOD_US, handler)
+            }
         }
         gravitySensor?.let { sensor ->
             sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME, handler)
@@ -82,5 +87,10 @@ class ImuSensorController(
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         // Accuracy changes do not require restarting the sensor stream
+    }
+
+    private companion object {
+        const val TAG = "AxisImuSensor"
+        const val FALLBACK_GYRO_PERIOD_US = 5_000
     }
 }

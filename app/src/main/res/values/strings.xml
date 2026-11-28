@@ -66,4 +66,12 @@
     <string name="cd_exposure_slider">Atur kompensasi eksposur</string>
     <string name="cd_camera_preview">Pratinjau kamera langsung</string>
     <string name="cd_horizon_indicator">Indikator kemiringan cakrawala</string>
+
+    <!-- Crash Report -->
+    <string name="crash_title">AxisCam Mengalami Error</string>
+    <string name="crash_subtitle">Log crash ditangkap otomatis agar penyebabnya bisa langsung diperiksa.</string>
+    <string name="crash_copy_log">Salin Log</string>
+    <string name="crash_copied">Log disalin ke clipboard</string>
+    <string name="crash_restart_app">Buka Ulang</string>
+    <string name="crash_no_log">Tidak ada detail stacktrace yang tersimpan.</string>
 </resources>
