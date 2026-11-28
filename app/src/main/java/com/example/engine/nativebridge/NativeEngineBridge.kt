@@ -106,9 +106,9 @@ class NativeEngineBridge : Closeable {
         sensorPortraitAspect: Float,
         outputAspect: Float,
         gpuZoomFactor: Float,
+        effectiveZoom: Float,
         texMatrixScanX: Float,
         texMatrixScanY: Float,
-        hasOis: Boolean,
         isFrontCamera: Boolean,
     ) {
         val h = handle.get()
@@ -123,9 +123,9 @@ class NativeEngineBridge : Closeable {
                 sensorPortraitAspect,
                 outputAspect,
                 gpuZoomFactor,
+                effectiveZoom,
                 texMatrixScanX,
                 texMatrixScanY,
-                hasOis,
                 isFrontCamera,
             )
         }
@@ -193,9 +193,9 @@ class NativeEngineBridge : Closeable {
             sensorPortraitAspect: Float,
             outputAspect: Float,
             gpuZoomFactor: Float,
+            effectiveZoom: Float,
             texMatrixScanX: Float,
             texMatrixScanY: Float,
-            hasOis: Boolean,
             isFrontCamera: Boolean,
         )
         @JvmStatic private external fun nativeBuildFrameMesh(

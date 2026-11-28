@@ -427,14 +427,16 @@ class Camera2Controller(
     ) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
-        // Keep Hardware OIS ON whenever available (paired with C++ 11Hz complementary pre-filter):
-        // OIS physically cancels high-frequency micro-tremor during 33ms indoor exposures (preventing
-        // shake motion blur and 5x zoom optical shimmer), while C++ Gyro EIS owns all walking/pan motion.
+        // Lock Hardware OIS OFF whenever C++ Gyro EIS is active (STANDARD/ULTRA/HORIZON):
+        // OIS lens shift is uncompensated in IMU gyro data and causes 2x double-compensation if left ON.
+        // Enable Hardware OIS only in OFF mode where C++ Gyro EIS is disabled.
         if (profile.supportsOis) {
-            builder.set(
-                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
-            )
+            val oisMode = if (currentStabilizationMode == StabilizationMode.OFF) {
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+            } else {
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            }
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
         }
         // Keep HAL EIS OFF so our C++ 3D Homography + Rolling Shutter engine owns EIS cleanly
         builder.set(

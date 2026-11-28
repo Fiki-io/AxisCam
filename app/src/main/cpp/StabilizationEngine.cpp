@@ -83,7 +83,6 @@ void StabilizationEngine::reset() {
     integratedOrientation_ = Quat::identity();
     stage1Orientation_ = Quat::identity();
     smoothedOrientation_ = Quat::identity();
-    oisFilteredMeasured_ = Quat::identity();
     lastFrameTsNs_ = 0;
     hasSmoothedInit_ = false;
     sustainedWx_ = 0.0;
@@ -241,9 +240,9 @@ void StabilizationEngine::updateFrameState(
     float sensorPortraitAspect,
     float outputAspect,
     float gpuZoomFactor,
+    float effectiveZoom,
     float texMatrixScanX,
     float texMatrixScanY,
-    bool hasOis,
     bool isFrontCamera
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -301,37 +300,28 @@ void StabilizationEngine::updateFrameState(
             break;
     }
 
-    const int64_t safeExposureNs = (exposureTimeNs > 100000LL && exposureTimeNs < 100000000LL)
-        ? exposureTimeNs
-        : 16000000LL;
-    const int64_t skewNs = (rollingShutterSkewNs > 1000000LL && rollingShutterSkewNs < 80000000LL)
-        ? rollingShutterSkewNs
+    // Telephoto tripod-lock boost: heavier inertia when zoomed in (e.g. 5x) to hold framing rock-steady
+    const double zoomWeightBoost = 1.0 + clampDouble((static_cast<double>(effectiveZoom) - 1.5) * 0.14, 0.0, 0.60);
+    baseTau *= zoomWeightBoost;
+
+    const int64_t safeExposureNs = (exposureTimeNs > 100000LL)
+        ? std::min(exposureTimeNs, kMaxSafeExposureNs)
+        : 12000000LL;
+    const int64_t skewNs = (rollingShutterSkewNs > 1000000LL)
+        ? std::min(rollingShutterSkewNs, kMaxSafeRollingShutterNs)
         : kDefaultRollingShutterNs;
 
     // SENSOR_TIMESTAMP marks start of exposure of scanline 0; align to mid-frame photon center
     const int64_t exposureHalfNs = safeExposureNs / 2;
     const int64_t midFrameTsNs = frameTimestampNs + exposureHalfNs + (skewNs / 2);
-    const Quat qRawMidMeasured = sampleOrientationAt(midFrameTsNs);
+    const Quat qMidMeasured = sampleOrientationAt(midFrameTsNs);
+    cachedMidMeasured_ = qMidMeasured;
 
     double dtSec = 1.0 / 30.0;
     if (lastFrameTsNs_ > 0 && frameTimestampNs > lastFrameTsNs_) {
         dtSec = clampDouble(static_cast<double>(frameTimestampNs - lastFrameTsNs_) * 1e-9, 0.008, 0.12);
     }
     lastFrameTsNs_ = frameTimestampNs;
-
-    // When hardware OIS is active, OIS optically stabilizes >11Hz micro-tremors during exposure.
-    // Complementary pre-filtering prevents Gyro EIS from double-compensating those optical micro-shifts.
-    Quat qEffectiveMeasured = qRawMidMeasured;
-    if (!hasSmoothedInit_) {
-        oisFilteredMeasured_ = qRawMidMeasured;
-    } else if (hasOis) {
-        const double preAlpha = 1.0 - std::exp(-dtSec / kOisPreFilterTauSec);
-        oisFilteredMeasured_ = Quat::slerp(oisFilteredMeasured_, qRawMidMeasured, preAlpha);
-        qEffectiveMeasured = oisFilteredMeasured_;
-    } else {
-        oisFilteredMeasured_ = qRawMidMeasured;
-    }
-    cachedMidMeasured_ = qEffectiveMeasured;
 
     const double sustainedPanSpeed = std::sqrt(
         sustainedWx_ * sustainedWx_ +
@@ -345,15 +335,15 @@ void StabilizationEngine::updateFrameState(
     const double tanHalfV = std::tan(0.5 * clampDouble(fovPortraitVerticalRad, 0.04, 2.4));
 
     if (!hasSmoothedInit_) {
-        stage1Orientation_ = qEffectiveMeasured;
-        smoothedOrientation_ = qEffectiveMeasured;
+        stage1Orientation_ = qMidMeasured;
+        smoothedOrientation_ = qMidMeasured;
         hasSmoothedInit_ = true;
     } else {
         // Compute true available optical crop margin angle including active GPU zoom margin (critical at 5x zoom!)
         const double marginAngleRad = std::max(0.025, std::atan((1.0 - (1.0 / totalCrop)) * tanHalfH));
 
         // Measure current lag angle to progressively increase hydraulic follow-force near margin
-        const Quat qPreErr = Quat::multiply(qEffectiveMeasured.conjugate(), smoothedOrientation_).normalized();
+        const Quat qPreErr = Quat::multiply(qMidMeasured.conjugate(), smoothedOrientation_).normalized();
         const double preErrRad = 2.0 * std::acos(clampDouble(std::fabs(qPreErr.w), 0.0, 1.0));
         const double edgePressure = clampDouble(preErrRad / (marginAngleRad * 0.90), 0.0, 1.5);
         const double pressureCurve = edgePressure * edgePressure;
@@ -361,19 +351,19 @@ void StabilizationEngine::updateFrameState(
 
         const double alpha1 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, effectiveBaseTau * 0.62);
         const double alpha2 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, effectiveBaseTau);
-        stage1Orientation_ = Quat::slerp(stage1Orientation_, qEffectiveMeasured, alpha1);
+        stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, alpha1);
         smoothedOrientation_ = Quat::slerp(smoothedOrientation_, stage1Orientation_, alpha2);
 
         // Smooth C-infinity hyperbolic tangent ceiling
-        const Quat qPostErr = Quat::multiply(qEffectiveMeasured.conjugate(), smoothedOrientation_).normalized();
+        const Quat qPostErr = Quat::multiply(qMidMeasured.conjugate(), smoothedOrientation_).normalized();
         const double postErrRad = 2.0 * std::acos(clampDouble(std::fabs(qPostErr.w), 0.0, 1.0));
         const double softCeilingRad = marginAngleRad * 1.02;
         if (postErrRad > 1e-5) {
             const double targetErrRad = softCeilingRad * std::tanh(postErrRad / softCeilingRad);
             if (targetErrRad < postErrRad) {
                 const double pullRatio = clampDouble(1.0 - (targetErrRad / postErrRad), 0.0, 0.45);
-                smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qEffectiveMeasured, pullRatio);
-                stage1Orientation_ = Quat::slerp(stage1Orientation_, qEffectiveMeasured, pullRatio * 0.6);
+                smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qMidMeasured, pullRatio);
+                stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, pullRatio * 0.6);
             }
         }
     }
@@ -398,25 +388,22 @@ void StabilizationEngine::updateFrameState(
     const double scaleX = aspectScaleX / totalCrop;
     const double scaleY = aspectScaleY / totalCrop;
 
-    // Build per-scanline rolling shutter offsets relative to mid-frame (scaled by safe strength)
-    std::array<Quat, kMeshGridPoints> scanOffsets{};
+    // Build per-scanline rolling shutter orientations along true texture readout axis
+    std::array<Quat, kMeshGridPoints> scanMeasured{};
     for (int s = 0; s < kMeshGridPoints; ++s) {
         if (enableRollingShutter) {
             const double scanRatio = static_cast<double>(s) / static_cast<double>(kMeshGridQuads);
             const double centeredRatio = (scanRatio - 0.5) * kRollingShutterStrength;
             const int64_t scanTsNs = midFrameTsNs + static_cast<int64_t>(centeredRatio * static_cast<double>(skewNs));
-            const Quat qScan = sampleOrientationAt(scanTsNs);
-            // Relative rolling-shutter delta from mid-frame: qScan^-1 * qRawMid
-            scanOffsets[s] = Quat::multiply(qScan.conjugate(), qRawMidMeasured).normalized();
+            scanMeasured[s] = sampleOrientationAt(scanTsNs);
         } else {
-            scanOffsets[s] = Quat::identity();
+            scanMeasured[s] = qMidMeasured;
         }
     }
 
     auto buildCandidateCorrections = [&](const Quat& candidateSmoothed, std::array<Quat, kMeshGridPoints>& outCorr) {
-        const Quat qBase = Quat::multiply(qEffectiveMeasured.conjugate(), candidateSmoothed).normalized();
         for (int s = 0; s < kMeshGridPoints; ++s) {
-            Quat qCorr = Quat::multiply(scanOffsets[s], qBase).normalized();
+            Quat qCorr = Quat::multiply(scanMeasured[s].conjugate(), candidateSmoothed).normalized();
             if (enableHorizonLock) {
                 qCorr = Quat::multiply(qCorr, qHorizonRoll).normalized();
             }
@@ -438,6 +425,10 @@ void StabilizationEngine::updateFrameState(
                 if (!projectGridPoint(corr[sliceIdx], nx, ny, tanHalfH, tanHalfV, scaleX, scaleY, u, v)) {
                     return false;
                 }
+                if (u < kUpdateUvMinBound || u > kUpdateUvMaxBound ||
+                    v < kUpdateUvMinBound || v > kUpdateUvMaxBound) {
+                    return false;
+                }
             }
         }
         return true;
@@ -452,7 +443,7 @@ void StabilizationEngine::updateFrameState(
         std::array<Quat, kMeshGridPoints> testCorr{};
         for (int iter = 0; iter < kClampBinarySearchSteps; ++iter) {
             const double mid = 0.5 * (lo + hi);
-            const Quat qCand = Quat::slerp(qEffectiveMeasured, smoothedOrientation_, mid);
+            const Quat qCand = Quat::slerp(qMidMeasured, smoothedOrientation_, mid);
             buildCandidateCorrections(qCand, testCorr);
             if (perimeterInside(testCorr)) {
                 lo = mid;
@@ -460,7 +451,7 @@ void StabilizationEngine::updateFrameState(
                 hi = mid;
             }
         }
-        smoothedOrientation_ = Quat::slerp(qEffectiveMeasured, smoothedOrientation_, lo);
+        smoothedOrientation_ = Quat::slerp(qMidMeasured, smoothedOrientation_, lo);
         stage1Orientation_ = Quat::slerp(stage1Orientation_, smoothedOrientation_, 0.65);
         buildCandidateCorrections(smoothedOrientation_, cachedReadoutCorrections_);
     }

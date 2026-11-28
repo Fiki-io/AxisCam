@@ -133,9 +133,9 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
     jfloat sensorPortraitAspect,
     jfloat outputAspect,
     jfloat gpuZoomFactor,
+    jfloat effectiveZoom,
     jfloat texMatrixScanX,
     jfloat texMatrixScanY,
-    jboolean hasOis,
     jboolean isFrontCamera
 ) {
     auto* engine = fromHandle(handle);
@@ -149,9 +149,9 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
             sensorPortraitAspect,
             outputAspect,
             gpuZoomFactor,
+            effectiveZoom,
             texMatrixScanX,
             texMatrixScanY,
-            hasOis == JNI_TRUE,
             isFrontCamera == JNI_TRUE
         );
     }

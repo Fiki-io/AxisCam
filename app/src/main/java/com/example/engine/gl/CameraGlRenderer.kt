@@ -181,11 +181,11 @@ class CameraGlRenderer(
     }
 
     fun submitFrameMetadata(metadata: FrameSensorMetadata) {
-        if (metadata.exposureTimeNs in 100_000L..100_000_000L) {
-            lastKnownExposureTimeNs = metadata.exposureTimeNs
+        if (metadata.exposureTimeNs >= 100_000L) {
+            lastKnownExposureTimeNs = metadata.exposureTimeNs.coerceIn(100_000L, 33_333_333L)
         }
-        if (metadata.rollingShutterSkewNs in 1_000_000L..80_000_000L) {
-            lastKnownRollingSkewNs = metadata.rollingShutterSkewNs
+        if (metadata.rollingShutterSkewNs >= 1_000_000L) {
+            lastKnownRollingSkewNs = metadata.rollingShutterSkewNs.coerceIn(1_000_000L, 16_000_000L)
         }
         metadataCache[metadata.timestampNs] = metadata
         if (metadataCache.size > 28) {
@@ -455,9 +455,9 @@ class CameraGlRenderer(
                 sensorPortraitAspect = sensorPortraitAspect,
                 outputAspect = previewOutputAspect,
                 gpuZoomFactor = currentGpuZoom,
+                effectiveZoom = currentEffectiveZoom,
                 texMatrixScanX = combinedTexMatrix[1],
                 texMatrixScanY = combinedTexMatrix[5],
-                hasOis = profile.supportsOis,
                 isFrontCamera = profile.isFront,
             )
 

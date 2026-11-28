@@ -48,9 +48,9 @@ public:
         float sensorPortraitAspect,
         float outputAspect,
         float gpuZoomFactor,
+        float effectiveZoom,
         float texMatrixScanX,
         float texMatrixScanY,
-        bool hasOis,
         bool isFrontCamera
     );
 
@@ -80,7 +80,6 @@ private:
     // Two-stage cascade (2nd-order heavy inertia) virtual gimbal state
     Quat stage1Orientation_ = Quat::identity();
     Quat smoothedOrientation_ = Quat::identity();
-    Quat oisFilteredMeasured_ = Quat::identity();
     int64_t lastFrameTsNs_ = 0;
     bool hasSmoothedInit_ = false;
 

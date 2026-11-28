@@ -45,9 +45,12 @@ constexpr double kPanVelocityMaxRadPerSec = 2.20;
 constexpr double kBiasQuietThresholdRadPerSec = 0.008;
 constexpr double kBiasAlpha = 0.0008;
 
-// OIS-complementary pre-filter (~11Hz) when hardware OIS is active to prevent double-compensating optical micro-tremor
-constexpr double kOisPreFilterTauSec = 0.014;
-constexpr double kRollingShutterStrength = 0.85;
+// Rolling shutter readout bounds & strength (guards against HAL reporting full 33ms frame duration as skew)
+constexpr int64_t kMaxSafeExposureNs = 33333333LL;
+constexpr int64_t kMaxSafeRollingShutterNs = 16000000LL;
+constexpr double kRollingShutterStrength = 0.75;
+constexpr double kUpdateUvMinBound = 0.010;
+constexpr double kUpdateUvMaxBound = 0.990;
 
 // Horizon lock gravity smoothing
 constexpr double kGravityAlpha = 0.05;
