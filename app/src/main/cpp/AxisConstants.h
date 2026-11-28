@@ -41,9 +41,13 @@ constexpr double kSustainedOmegaTauSec = 0.48;
 constexpr double kPanVelocityKneeRadPerSec = 0.75;
 constexpr double kPanVelocityMaxRadPerSec = 2.20;
 
-// Online gyroscope bias estimator thresholds
-constexpr double kBiasQuietThresholdRadPerSec = 0.04;
-constexpr double kBiasAlpha = 0.003;
+// Online gyroscope bias estimator thresholds (tightened for pre-calibrated TYPE_GYROSCOPE so 5x sway is never absorbed as bias)
+constexpr double kBiasQuietThresholdRadPerSec = 0.008;
+constexpr double kBiasAlpha = 0.0008;
+
+// OIS-complementary pre-filter (~11Hz) when hardware OIS is active to prevent double-compensating optical micro-tremor
+constexpr double kOisPreFilterTauSec = 0.014;
+constexpr double kRollingShutterStrength = 0.85;
 
 // Horizon lock gravity smoothing
 constexpr double kGravityAlpha = 0.05;

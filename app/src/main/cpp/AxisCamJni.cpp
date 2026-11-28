@@ -129,7 +129,13 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
     jlong exposureTimeNs,
     jlong rollingShutterSkewNs,
     jfloat fovPortraitHorizontalRad,
-    jint sensorOrientation,
+    jfloat fovPortraitVerticalRad,
+    jfloat sensorPortraitAspect,
+    jfloat outputAspect,
+    jfloat gpuZoomFactor,
+    jfloat texMatrixScanX,
+    jfloat texMatrixScanY,
+    jboolean hasOis,
     jboolean isFrontCamera
 ) {
     auto* engine = fromHandle(handle);
@@ -139,7 +145,13 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
             static_cast<int64_t>(exposureTimeNs),
             static_cast<int64_t>(rollingShutterSkewNs),
             fovPortraitHorizontalRad,
-            static_cast<int>(sensorOrientation),
+            fovPortraitVerticalRad,
+            sensorPortraitAspect,
+            outputAspect,
+            gpuZoomFactor,
+            texMatrixScanX,
+            texMatrixScanY,
+            hasOis == JNI_TRUE,
             isFrontCamera == JNI_TRUE
         );
     }

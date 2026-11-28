@@ -37,13 +37,20 @@ public:
     void pushGravity(int64_t timestampNs, float gx, float gy, float gz);
 
     // Must be called STRICTLY ONCE per new camera frame (on updateTexImage).
-    // Advances the 2nd-order weighted virtual gimbal and caches per-scanline corrections.
+    // Advances the 2nd-order weighted virtual gimbal, enforces exact 2D UV boundary smoothly,
+    // and caches per-scanline corrections along the true texture readout axis.
     void updateFrameState(
         int64_t frameTimestampNs,
         int64_t exposureTimeNs,
         int64_t rollingShutterSkewNs,
         float fovPortraitHorizontalRad,
-        int sensorOrientation,
+        float fovPortraitVerticalRad,
+        float sensorPortraitAspect,
+        float outputAspect,
+        float gpuZoomFactor,
+        float texMatrixScanX,
+        float texMatrixScanY,
+        bool hasOis,
         bool isFrontCamera
     );
 
@@ -73,6 +80,7 @@ private:
     // Two-stage cascade (2nd-order heavy inertia) virtual gimbal state
     Quat stage1Orientation_ = Quat::identity();
     Quat smoothedOrientation_ = Quat::identity();
+    Quat oisFilteredMeasured_ = Quat::identity();
     int64_t lastFrameTsNs_ = 0;
     bool hasSmoothedInit_ = false;
 
@@ -94,8 +102,7 @@ private:
     // Cached per-scanline correction quaternions along true sensor readout axis
     std::array<Quat, kMeshGridPoints> cachedReadoutCorrections_{};
     Quat cachedMidMeasured_ = Quat::identity();
-    int cachedSensorOrientation_ = 90;
-    bool cachedIsFrontCamera_ = false;
+    int cachedScanAxisMode_ = 0; // 0: +col, 1: -col, 2: +row, 3: -row
     bool hasCachedFrame_ = false;
     float cachedHorizonRollDeg_ = 0.0f;
 

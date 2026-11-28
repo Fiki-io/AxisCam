@@ -45,21 +45,23 @@ bool projectGridPoint(
             outV >= kUvMinBound && outV <= kUvMaxBound);
 }
 
-int readoutSliceIndexForVertex(int col, int row, int sensorOrientation, bool isFrontCamera) {
-    // Map portrait grid vertex (col 0..12 left->right, row 0..12 top->bottom) to physical sensor readout scanline
+int resolveScanAxisMode(float texMatrixScanX, float texMatrixScanY) {
+    // Determine which portrait grid axis maps to sensor buffer row 0 -> row H (v_tex: 0 -> 1)
+    if (std::fabs(texMatrixScanX) >= std::fabs(texMatrixScanY)) {
+        return (texMatrixScanX >= 0.0f) ? 0 : 1; // 0: col (left=0->right=1), 1: last-col (right=0->left=1)
+    } else {
+        return (texMatrixScanY <= 0.0f) ? 2 : 3; // 2: row (top=0->bottom=1), 3: last-row (bottom=0->top=1)
+    }
+}
+
+int readoutSliceIndexForVertex(int col, int row, int scanAxisMode) {
     const int last = kMeshGridQuads;
-    switch (sensorOrientation) {
-        case 90:
-            // Landscape sensor rotated 90 CW: sensor row 0 is on portrait RIGHT (col = last)
-            return last - col;
-        case 270:
-            // Front camera selfie preview is horizontally mirrored
-            return isFrontCamera ? (last - col) : col;
-        case 180:
-            return last - row;
-        case 0:
-        default:
-            return row;
+    switch (scanAxisMode) {
+        case 0:  return col;
+        case 1:  return last - col;
+        case 2:  return row;
+        case 3:
+        default: return last - row;
     }
 }
 
@@ -81,6 +83,7 @@ void StabilizationEngine::reset() {
     integratedOrientation_ = Quat::identity();
     stage1Orientation_ = Quat::identity();
     smoothedOrientation_ = Quat::identity();
+    oisFilteredMeasured_ = Quat::identity();
     lastFrameTsNs_ = 0;
     hasSmoothedInit_ = false;
     sustainedWx_ = 0.0;
@@ -234,7 +237,13 @@ void StabilizationEngine::updateFrameState(
     int64_t exposureTimeNs,
     int64_t rollingShutterSkewNs,
     float fovPortraitHorizontalRad,
-    int sensorOrientation,
+    float fovPortraitVerticalRad,
+    float sensorPortraitAspect,
+    float outputAspect,
+    float gpuZoomFactor,
+    float texMatrixScanX,
+    float texMatrixScanY,
+    bool hasOis,
     bool isFrontCamera
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -294,7 +303,7 @@ void StabilizationEngine::updateFrameState(
 
     const int64_t safeExposureNs = (exposureTimeNs > 100000LL && exposureTimeNs < 100000000LL)
         ? exposureTimeNs
-        : 10000000LL;
+        : 16000000LL;
     const int64_t skewNs = (rollingShutterSkewNs > 1000000LL && rollingShutterSkewNs < 80000000LL)
         ? rollingShutterSkewNs
         : kDefaultRollingShutterNs;
@@ -302,8 +311,7 @@ void StabilizationEngine::updateFrameState(
     // SENSOR_TIMESTAMP marks start of exposure of scanline 0; align to mid-frame photon center
     const int64_t exposureHalfNs = safeExposureNs / 2;
     const int64_t midFrameTsNs = frameTimestampNs + exposureHalfNs + (skewNs / 2);
-    const Quat qMidMeasured = sampleOrientationAt(midFrameTsNs);
-    cachedMidMeasured_ = qMidMeasured;
+    const Quat qRawMidMeasured = sampleOrientationAt(midFrameTsNs);
 
     double dtSec = 1.0 / 30.0;
     if (lastFrameTsNs_ > 0 && frameTimestampNs > lastFrameTsNs_) {
@@ -311,44 +319,61 @@ void StabilizationEngine::updateFrameState(
     }
     lastFrameTsNs_ = frameTimestampNs;
 
+    // When hardware OIS is active, OIS optically stabilizes >11Hz micro-tremors during exposure.
+    // Complementary pre-filtering prevents Gyro EIS from double-compensating those optical micro-shifts.
+    Quat qEffectiveMeasured = qRawMidMeasured;
+    if (!hasSmoothedInit_) {
+        oisFilteredMeasured_ = qRawMidMeasured;
+    } else if (hasOis) {
+        const double preAlpha = 1.0 - std::exp(-dtSec / kOisPreFilterTauSec);
+        oisFilteredMeasured_ = Quat::slerp(oisFilteredMeasured_, qRawMidMeasured, preAlpha);
+        qEffectiveMeasured = oisFilteredMeasured_;
+    } else {
+        oisFilteredMeasured_ = qRawMidMeasured;
+    }
+    cachedMidMeasured_ = qEffectiveMeasured;
+
     const double sustainedPanSpeed = std::sqrt(
         sustainedWx_ * sustainedWx_ +
         sustainedWy_ * sustainedWy_ +
         sustainedWz_ * sustainedWz_
     );
 
+    const double safeZoom = std::max(1.0, static_cast<double>(gpuZoomFactor));
+    const double totalCrop = baseCrop * safeZoom;
+    const double tanHalfH = std::tan(0.5 * clampDouble(fovPortraitHorizontalRad, 0.04, 2.4));
+    const double tanHalfV = std::tan(0.5 * clampDouble(fovPortraitVerticalRad, 0.04, 2.4));
+
     if (!hasSmoothedInit_) {
-        stage1Orientation_ = qMidMeasured;
-        smoothedOrientation_ = qMidMeasured;
+        stage1Orientation_ = qEffectiveMeasured;
+        smoothedOrientation_ = qEffectiveMeasured;
         hasSmoothedInit_ = true;
     } else {
-        // Compute available optical crop margin angle for smooth hydraulic soft-limiting
-        const double tanHalfH = std::tan(0.5 * clampDouble(fovPortraitHorizontalRad, 0.05, 2.4));
-        const double marginAngleRad = std::max(0.025, std::atan((1.0 - (1.0 / baseCrop)) * tanHalfH));
+        // Compute true available optical crop margin angle including active GPU zoom margin (critical at 5x zoom!)
+        const double marginAngleRad = std::max(0.025, std::atan((1.0 - (1.0 / totalCrop)) * tanHalfH));
 
         // Measure current lag angle to progressively increase hydraulic follow-force near margin
-        const Quat qPreErr = Quat::multiply(qMidMeasured.conjugate(), smoothedOrientation_).normalized();
+        const Quat qPreErr = Quat::multiply(qEffectiveMeasured.conjugate(), smoothedOrientation_).normalized();
         const double preErrRad = 2.0 * std::acos(clampDouble(std::fabs(qPreErr.w), 0.0, 1.0));
-        const double edgePressure = clampDouble(preErrRad / (marginAngleRad * 0.92), 0.0, 1.5);
-        // Smooth C2 hydraulic boost: near center (edgePressure < 0.5) full heavy tau; near edge glides smoothly
+        const double edgePressure = clampDouble(preErrRad / (marginAngleRad * 0.90), 0.0, 1.5);
         const double pressureCurve = edgePressure * edgePressure;
-        const double effectiveBaseTau = baseTau / (1.0 + 3.2 * pressureCurve);
+        const double effectiveBaseTau = baseTau / (1.0 + 3.0 * pressureCurve);
 
         const double alpha1 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, effectiveBaseTau * 0.62);
         const double alpha2 = computeAdaptiveAlpha(dtSec, sustainedPanSpeed, effectiveBaseTau);
-        stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, alpha1);
+        stage1Orientation_ = Quat::slerp(stage1Orientation_, qEffectiveMeasured, alpha1);
         smoothedOrientation_ = Quat::slerp(smoothedOrientation_, stage1Orientation_, alpha2);
 
-        // Smooth C-infinity hyperbolic tangent ceiling (never snaps abruptly like a hard clip)
-        const Quat qPostErr = Quat::multiply(qMidMeasured.conjugate(), smoothedOrientation_).normalized();
+        // Smooth C-infinity hyperbolic tangent ceiling
+        const Quat qPostErr = Quat::multiply(qEffectiveMeasured.conjugate(), smoothedOrientation_).normalized();
         const double postErrRad = 2.0 * std::acos(clampDouble(std::fabs(qPostErr.w), 0.0, 1.0));
-        const double softCeilingRad = marginAngleRad * 1.04;
+        const double softCeilingRad = marginAngleRad * 1.02;
         if (postErrRad > 1e-5) {
             const double targetErrRad = softCeilingRad * std::tanh(postErrRad / softCeilingRad);
             if (targetErrRad < postErrRad) {
-                const double pullRatio = clampDouble(1.0 - (targetErrRad / postErrRad), 0.0, 0.5);
-                smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qMidMeasured, pullRatio);
-                stage1Orientation_ = Quat::slerp(stage1Orientation_, qMidMeasured, pullRatio * 0.6);
+                const double pullRatio = clampDouble(1.0 - (targetErrRad / postErrRad), 0.0, 0.45);
+                smoothedOrientation_ = Quat::slerp(smoothedOrientation_, qEffectiveMeasured, pullRatio);
+                stage1Orientation_ = Quat::slerp(stage1Orientation_, qEffectiveMeasured, pullRatio * 0.6);
             }
         }
     }
@@ -357,27 +382,87 @@ void StabilizationEngine::updateFrameState(
         ? Quat::fromAxisAngle(0.0, 0.0, 1.0, -smoothedHorizonRollRad_ * horizonWeight)
         : Quat::identity();
 
-    cachedSensorOrientation_ = sensorOrientation;
-    cachedIsFrontCamera_ = isFrontCamera;
+    const int scanAxisMode = resolveScanAxisMode(texMatrixScanX, texMatrixScanY);
+    cachedScanAxisMode_ = scanAxisMode;
 
+    // Precompute exact 2D frame aspect scaling to validate the true 2D UV perimeter ONCE per frame
+    const double safeSensorAspect = std::max(0.2, static_cast<double>(sensorPortraitAspect));
+    const double safeOutputAspect = std::max(0.2, static_cast<double>(outputAspect));
+    double aspectScaleX = 1.0;
+    double aspectScaleY = 1.0;
+    if (safeSensorAspect > safeOutputAspect) {
+        aspectScaleX = safeOutputAspect / safeSensorAspect;
+    } else if (safeSensorAspect < safeOutputAspect) {
+        aspectScaleY = safeSensorAspect / safeOutputAspect;
+    }
+    const double scaleX = aspectScaleX / totalCrop;
+    const double scaleY = aspectScaleY / totalCrop;
+
+    // Build per-scanline rolling shutter offsets relative to mid-frame (scaled by safe strength)
+    std::array<Quat, kMeshGridPoints> scanOffsets{};
     for (int s = 0; s < kMeshGridPoints; ++s) {
-        const double scanRatio = static_cast<double>(s) / static_cast<double>(kMeshGridQuads);
-        Quat qScanMeasured = qMidMeasured;
         if (enableRollingShutter) {
-            const int64_t scanTsNs = frameTimestampNs + exposureHalfNs +
-                static_cast<int64_t>(scanRatio * static_cast<double>(skewNs));
-            qScanMeasured = sampleOrientationAt(scanTsNs);
+            const double scanRatio = static_cast<double>(s) / static_cast<double>(kMeshGridQuads);
+            const double centeredRatio = (scanRatio - 0.5) * kRollingShutterStrength;
+            const int64_t scanTsNs = midFrameTsNs + static_cast<int64_t>(centeredRatio * static_cast<double>(skewNs));
+            const Quat qScan = sampleOrientationAt(scanTsNs);
+            // Relative rolling-shutter delta from mid-frame: qScan^-1 * qRawMid
+            scanOffsets[s] = Quat::multiply(qScan.conjugate(), qRawMidMeasured).normalized();
+        } else {
+            scanOffsets[s] = Quat::identity();
         }
+    }
 
-        // Camera correction rotation: d_cam = qMeasured^-1 * qSmoothed * d_virt
-        Quat qCorr = Quat::multiply(qScanMeasured.conjugate(), smoothedOrientation_).normalized();
-        if (enableHorizonLock) {
-            qCorr = Quat::multiply(qCorr, qHorizonRoll).normalized();
+    auto buildCandidateCorrections = [&](const Quat& candidateSmoothed, std::array<Quat, kMeshGridPoints>& outCorr) {
+        const Quat qBase = Quat::multiply(qEffectiveMeasured.conjugate(), candidateSmoothed).normalized();
+        for (int s = 0; s < kMeshGridPoints; ++s) {
+            Quat qCorr = Quat::multiply(scanOffsets[s], qBase).normalized();
+            if (enableHorizonLock) {
+                qCorr = Quat::multiply(qCorr, qHorizonRoll).normalized();
+            }
+            if (isFrontCamera) {
+                qCorr = mirrorCorrectionForFrontCamera(qCorr);
+            }
+            outCorr[s] = qCorr;
         }
-        if (isFrontCamera) {
-            qCorr = mirrorCorrectionForFrontCamera(qCorr);
+    };
+
+    auto perimeterInside = [&](const std::array<Quat, kMeshGridPoints>& corr) -> bool {
+        for (int r = 0; r < kMeshGridPoints; ++r) {
+            const double ny = 1.0 - 2.0 * (static_cast<double>(r) / static_cast<double>(kMeshGridQuads));
+            const int cStep = (r == 0 || r == kMeshGridQuads) ? 1 : kMeshGridQuads;
+            for (int c = 0; c < kMeshGridPoints; c += cStep) {
+                const double nx = -1.0 + 2.0 * (static_cast<double>(c) / static_cast<double>(kMeshGridQuads));
+                const int sliceIdx = readoutSliceIndexForVertex(c, r, scanAxisMode);
+                double u, v;
+                if (!projectGridPoint(corr[sliceIdx], nx, ny, tanHalfH, tanHalfV, scaleX, scaleY, u, v)) {
+                    return false;
+                }
+            }
         }
-        cachedReadoutCorrections_[s] = qCorr;
+        return true;
+    };
+
+    // Enforce exact 2D UV perimeter boundary directly on smoothedOrientation_ ONCE per frame!
+    // Prevents diagonal roll+pitch+yaw shakes from causing frame-to-frame validAlpha flickering/glitches.
+    buildCandidateCorrections(smoothedOrientation_, cachedReadoutCorrections_);
+    if (!perimeterInside(cachedReadoutCorrections_)) {
+        double lo = 0.0;
+        double hi = 1.0;
+        std::array<Quat, kMeshGridPoints> testCorr{};
+        for (int iter = 0; iter < kClampBinarySearchSteps; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            const Quat qCand = Quat::slerp(qEffectiveMeasured, smoothedOrientation_, mid);
+            buildCandidateCorrections(qCand, testCorr);
+            if (perimeterInside(testCorr)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        smoothedOrientation_ = Quat::slerp(qEffectiveMeasured, smoothedOrientation_, lo);
+        stage1Orientation_ = Quat::slerp(stage1Orientation_, smoothedOrientation_, 0.65);
+        buildCandidateCorrections(smoothedOrientation_, cachedReadoutCorrections_);
     }
 
     hasCachedFrame_ = true;
@@ -449,7 +534,7 @@ FrameMeshResult StabilizationEngine::buildFrameMesh(
             const int cStep = (r == 0 || r == kMeshGridQuads) ? 1 : kMeshGridQuads;
             for (int c = 0; c < kMeshGridPoints; c += cStep) {
                 const double nx = -1.0 + 2.0 * (static_cast<double>(c) / static_cast<double>(kMeshGridQuads));
-                const int sliceIdx = readoutSliceIndexForVertex(c, r, cachedSensorOrientation_, cachedIsFrontCamera_);
+                const int sliceIdx = readoutSliceIndexForVertex(c, r, cachedScanAxisMode_);
                 const Quat qTest = (alpha >= 0.999)
                     ? cachedReadoutCorrections_[sliceIdx]
                     : Quat::slerp(Quat::identity(), cachedReadoutCorrections_[sliceIdx], alpha);
@@ -490,7 +575,7 @@ FrameMeshResult StabilizationEngine::buildFrameMesh(
         const double ny = 1.0 - 2.0 * (static_cast<double>(r) / static_cast<double>(kMeshGridQuads));
         for (int c = 0; c < kMeshGridPoints; ++c) {
             const double nx = -1.0 + 2.0 * (static_cast<double>(c) / static_cast<double>(kMeshGridQuads));
-            const int sliceIdx = readoutSliceIndexForVertex(c, r, cachedSensorOrientation_, cachedIsFrontCamera_);
+            const int sliceIdx = readoutSliceIndexForVertex(c, r, cachedScanAxisMode_);
 
             double u = 0.5, v = 0.5;
             projectGridPoint(scaledCorrections[sliceIdx], nx, ny, tanHalfFovX, tanHalfFovY, scaleX, scaleY, u, v);

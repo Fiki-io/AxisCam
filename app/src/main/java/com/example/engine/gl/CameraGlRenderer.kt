@@ -78,6 +78,8 @@ class CameraGlRenderer(
     private var bootMinusMonoOffsetNs = 0L
     private var hasBootMinusMonoOffset = false
     private var lastTelemetryEmitMs = 0L
+    @Volatile private var lastKnownExposureTimeNs = 16_000_000L
+    @Volatile private var lastKnownRollingSkewNs = 12_000_000L
 
     private val captureStartZoomCache = ConcurrentHashMap<Long, Float>()
     private val metadataCache = ConcurrentHashMap<Long, FrameSensorMetadata>()
@@ -179,6 +181,12 @@ class CameraGlRenderer(
     }
 
     fun submitFrameMetadata(metadata: FrameSensorMetadata) {
+        if (metadata.exposureTimeNs in 100_000L..100_000_000L) {
+            lastKnownExposureTimeNs = metadata.exposureTimeNs
+        }
+        if (metadata.rollingShutterSkewNs in 1_000_000L..80_000_000L) {
+            lastKnownRollingSkewNs = metadata.rollingShutterSkewNs
+        }
         metadataCache[metadata.timestampNs] = metadata
         if (metadataCache.size > 28) {
             val oldest = metadataCache.keys.minOrNull()
@@ -420,8 +428,8 @@ class CameraGlRenderer(
 
             val rawTsNs = st.timestamp
             val meta = findMetadataForTimestamp(rawTsNs)
-            val rollingSkewNs = meta?.rollingShutterSkewNs ?: 11_000_000L
-            val exposureTimeNs = meta?.exposureTimeNs ?: 10_000_000L
+            val rollingSkewNs = meta?.rollingShutterSkewNs ?: lastKnownRollingSkewNs
+            val exposureTimeNs = meta?.exposureTimeNs ?: lastKnownExposureTimeNs
 
             // Prefer onCaptureCompleted applied zoom if already arrived; otherwise use guaranteed
             // onCaptureStarted zoom (which arrives 35-50ms BEFORE onFrameAvailable for this exact timestamp).
@@ -434,14 +442,22 @@ class CameraGlRenderer(
 
             val syncedTsNs = alignTimestampToGyroClock(rawTsNs, profile)
             val effectiveFov = computeEffectivePortraitFov(profile, streamSize, lastFrameAppliedHwZoom)
+            val sensorPortraitAspect = computeSensorPortraitAspect(profile)
+            val previewOutputAspect = previewWidth.toFloat() / previewHeight.coerceAtLeast(1).toFloat()
 
-            // Advance the C++ 2nd-order virtual gimbal STRICTLY ONCE per new camera sensor frame
+            // Advance the C++ 2nd-order virtual gimbal + exact 2D UV perimeter limiter STRICTLY ONCE per frame
             nativeBridge.updateFrameState(
                 frameTimestampNs = syncedTsNs,
                 exposureTimeNs = exposureTimeNs,
                 rollingShutterSkewNs = rollingSkewNs,
                 fovPortraitHorizontalRad = effectiveFov.first,
-                sensorOrientation = profile.sensorOrientation,
+                fovPortraitVerticalRad = effectiveFov.second,
+                sensorPortraitAspect = sensorPortraitAspect,
+                outputAspect = previewOutputAspect,
+                gpuZoomFactor = currentGpuZoom,
+                texMatrixScanX = combinedTexMatrix[1],
+                texMatrixScanY = combinedTexMatrix[5],
+                hasOis = profile.supportsOis,
                 isFrontCamera = profile.isFront,
             )
 
