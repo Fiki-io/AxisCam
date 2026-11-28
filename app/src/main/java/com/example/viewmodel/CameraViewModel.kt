@@ -173,8 +173,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.isRecording || state.resolutionPreset == preset) return
         if (preset !in state.availableResolutions) return
+        val prevIs4k = state.resolutionPreset == VideoResolutionPreset.UHD_4K
+        val nextIs4k = preset == VideoResolutionPreset.UHD_4K
         _uiState.update { it.copy(resolutionPreset = preset) }
         reconfigureZoomHandoverCeiling()
+        if (prevIs4k != nextIs4k && state.stabilizationMode != StabilizationMode.HORIZON) {
+            openActiveCameraIfReady()
+        }
     }
 
     fun selectTargetFps(fps: Int) {
@@ -331,6 +336,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val cam2 = Camera2Controller(
                 cameraManager = cameraManager,
+                onCaptureStartZoom = { tsNs, reqZoom -> renderer.submitCaptureStartZoom(tsNs, reqZoom) },
                 onFrameMetadata = { meta -> renderer.submitFrameMetadata(meta) },
                 onAppliedHardwareZoom = { appliedHw -> bridge.setAppliedHardwareZoom(appliedHw) },
                 onSessionConfigured = { configuredProfile, configuredSize ->
@@ -493,6 +499,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             surfaceTexture = st,
             captureMode = state.captureMode,
             stabilizationMode = state.stabilizationMode,
+            resolutionPreset = state.resolutionPreset,
             targetFps = state.targetFps,
             flashMode = state.flashMode,
             exposureComp = exposureStepsCurrent,

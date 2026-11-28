@@ -129,6 +129,7 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
     jlong exposureTimeNs,
     jlong rollingShutterSkewNs,
     jfloat fovPortraitHorizontalRad,
+    jint sensorOrientation,
     jboolean isFrontCamera
 ) {
     auto* engine = fromHandle(handle);
@@ -138,6 +139,7 @@ Java_com_example_engine_nativebridge_NativeEngineBridge_nativeUpdateFrameState(
             static_cast<int64_t>(exposureTimeNs),
             static_cast<int64_t>(rollingShutterSkewNs),
             fovPortraitHorizontalRad,
+            static_cast<int>(sensorOrientation),
             isFrontCamera == JNI_TRUE
         );
     }

@@ -118,6 +118,16 @@ class CameraCapabilityScanner(
                     it == CameraMetadata.CONTROL_AF_MODE_AUTO
             } == true
 
+            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            val supportsFastNr = nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST) == true
+
+            val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            val supportsFastEdge = edgeModes?.contains(CameraMetadata.EDGE_MODE_FAST) == true
+
+            val antibandingModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+            val supportsAutoAntibanding =
+                antibandingModes?.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true
+
             val (minZoom, maxZoom) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
                 if (range != null) {
@@ -139,6 +149,7 @@ class CameraCapabilityScanner(
                 if (fpsRanges.any { it.upper >= 60 && it.lower <= 60 }) add(60)
             }.ifEmpty { listOf(30) }
 
+            val best2kStream = selectBestStreamSize(surfaceSizes, targetAspect = 16f / 9f, maxWidth = 2560)
             val best16x9Stream = selectBestStreamSize(surfaceSizes, targetAspect = 16f / 9f, maxWidth = 3840)
             val bestOpenGateStream = selectBestStreamSize(surfaceSizes, targetAspect = 4f / 3f, maxWidth = 2560)
             val bestPhoto = selectBestPhotoSize(jpegSizes.ifEmpty { surfaceSizes })
@@ -162,6 +173,9 @@ class CameraCapabilityScanner(
                 supportsFlash = supportsFlash,
                 supportsManualSensor = supportsManualSensor,
                 supportsAutoFocus = supportsAf,
+                supportsFastNoiseReduction = supportsFastNr,
+                supportsFastEdge = supportsFastEdge,
+                supportsAutoAntibanding = supportsAutoAntibanding,
                 minZoom = minZoom,
                 maxZoom = maxZoom,
                 fovPortraitHorizontalRad = fovPortraitH,
@@ -171,6 +185,7 @@ class CameraCapabilityScanner(
                 exposureCompRange = aeCompRange,
                 exposureCompStep = aeCompStep,
                 supportedFps = supportedFps,
+                best2kStreamSize = best2kStream,
                 best16x9StreamSize = best16x9Stream,
                 bestOpenGateStreamSize = bestOpenGateStream,
                 bestPhotoSize = bestPhoto,

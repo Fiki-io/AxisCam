@@ -28,10 +28,12 @@ import com.example.engine.model.CaptureMode
 import com.example.engine.model.FlashMode
 import com.example.engine.model.FrameSensorMetadata
 import com.example.engine.model.StabilizationMode
+import com.example.engine.model.VideoResolutionPreset
 import java.util.concurrent.Executors
 
 class Camera2Controller(
     private val cameraManager: CameraManager,
+    private val onCaptureStartZoom: (timestampNs: Long, requestedHwZoom: Float) -> Unit,
     private val onFrameMetadata: (FrameSensorMetadata) -> Unit,
     private val onAppliedHardwareZoom: (Float) -> Unit,
     private val onSessionConfigured: (CameraLensProfile, Size) -> Unit,
@@ -63,6 +65,21 @@ class Camera2Controller(
     private var pendingPhotoCallback: ((Result<ByteArray>) -> Unit)? = null
 
     private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            timestamp: Long,
+            frameNumber: Long,
+        ) {
+            // Fires 35-50ms BEFORE SurfaceTexture.onFrameAvailable with the EXACT matching SENSOR_TIMESTAMP
+            val reqZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                request.get(CaptureRequest.CONTROL_ZOOM_RATIO) ?: currentHardwareZoom
+            } else {
+                currentHardwareZoom
+            }.coerceAtLeast(0.5f)
+            onCaptureStartZoom(timestamp, reqZoom)
+        }
+
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
             request: CaptureRequest,
@@ -97,6 +114,7 @@ class Camera2Controller(
         surfaceTexture: SurfaceTexture,
         captureMode: CaptureMode,
         stabilizationMode: StabilizationMode,
+        resolutionPreset: VideoResolutionPreset,
         targetFps: Int,
         flashMode: FlashMode,
         exposureComp: Int,
@@ -115,10 +133,12 @@ class Camera2Controller(
             currentExposureComp = exposureComp
             currentHardwareZoom = profile.minZoom.coerceAtLeast(1.0f)
 
-            val streamSize = if (stabilizationMode == StabilizationMode.HORIZON) {
-                profile.bestOpenGateStreamSize
-            } else {
-                profile.best16x9StreamSize
+            // Use 2K (2560x1440) binned stream for 1080p/2K so MediaTek ISP keeps full 3DNR,
+            // faster rolling shutter readout, and rock-solid 30fps pacing; use 4K only for 4K output.
+            val streamSize = when {
+                stabilizationMode == StabilizationMode.HORIZON -> profile.bestOpenGateStreamSize
+                resolutionPreset == VideoResolutionPreset.UHD_4K -> profile.best16x9StreamSize
+                else -> profile.best2kStreamSize
             }
             activeStreamSize = streamSize
             surfaceTexture.setDefaultBufferSize(streamSize.width, streamSize.height)
@@ -424,15 +444,19 @@ class Camera2Controller(
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
             CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
         )
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
 
-        // Anti-motion-blur shutter assist in Ultra/Horizon modes via Action scene preference
-        if (!isStillCapture &&
-            (currentStabilizationMode == StabilizationMode.ULTRA || currentStabilizationMode == StabilizationMode.HORIZON)
-        ) {
-            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_ACTION)
-        } else {
-            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
+        // Clean zero-stall ISP noise reduction, edge enhancement, and antibanding
+        if (profile.supportsFastNoiseReduction) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
         }
+        if (profile.supportsFastEdge) {
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        }
+        if (profile.supportsAutoAntibanding) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        }
+        builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST)
 
         // Continuous autofocus tuned for mode
         if (profile.supportsAutoFocus) {

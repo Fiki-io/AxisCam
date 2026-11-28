@@ -37,16 +37,17 @@ public:
     void pushGravity(int64_t timestampNs, float gx, float gy, float gz);
 
     // Must be called STRICTLY ONCE per new camera frame (on updateTexImage).
-    // Advances the 2nd-order weighted virtual gimbal and caches per-row corrections.
+    // Advances the 2nd-order weighted virtual gimbal and caches per-scanline corrections.
     void updateFrameState(
         int64_t frameTimestampNs,
         int64_t exposureTimeNs,
         int64_t rollingShutterSkewNs,
         float fovPortraitHorizontalRad,
+        int sensorOrientation,
         bool isFrontCamera
     );
 
-    // Pure, read-only mesh builder safe to call multiple times per camera frame
+    // Pure, read-only 13x13 2D perspective mesh builder safe to call multiple times per frame
     // (preview, encoder, FBO photo, and 144Hz Choreographer smooth zoom redraws).
     FrameMeshResult buildFrameMesh(
         float fovPortraitHorizontalRad,
@@ -75,7 +76,7 @@ private:
     int64_t lastFrameTsNs_ = 0;
     bool hasSmoothedInit_ = false;
 
-    // Sustained-pan low-pass angular velocity vector (rejects oscillatory hand shake)
+    // Sustained-pan low-pass angular velocity vector (rejects oscillatory hand shake & footsteps)
     double sustainedWx_ = 0.0;
     double sustainedWy_ = 0.0;
     double sustainedWz_ = 0.0;
@@ -90,9 +91,11 @@ private:
     bool hasGravity_ = false;
     double smoothedHorizonRollRad_ = 0.0;
 
-    // Cached per-row correction quaternions for the current camera frame
-    std::array<Quat, kMeshRows> cachedRowCorrections_{};
+    // Cached per-scanline correction quaternions along true sensor readout axis
+    std::array<Quat, kMeshGridPoints> cachedReadoutCorrections_{};
     Quat cachedMidMeasured_ = Quat::identity();
+    int cachedSensorOrientation_ = 90;
+    bool cachedIsFrontCamera_ = false;
     bool hasCachedFrame_ = false;
     float cachedHorizonRollDeg_ = 0.0f;
 

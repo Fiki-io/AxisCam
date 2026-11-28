@@ -67,15 +67,15 @@ class VideoRecorderEngine(
         pendingEntry = entry
 
         return try {
-            val videoFormat = MediaFormat.createVideoFormat(AxisEngineConstants.VIDEO_MIME_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-
             val vEncoder = MediaCodec.createEncoderByType(AxisEngineConstants.VIDEO_MIME_AVC)
-            vEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val highProfileFormat = createVideoFormat(width, height, preset.bitrate, fps, useHighProfile = true)
+            try {
+                vEncoder.configure(highProfileFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                Log.w(TAG, "High profile AVC rejected, falling back to default profile: ${e.message}")
+                val fallbackFormat = createVideoFormat(width, height, preset.bitrate, fps, useHighProfile = false)
+                vEncoder.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surface = vEncoder.createInputSurface()
             vEncoder.start()
             videoEncoder = vEncoder
@@ -152,6 +152,30 @@ class VideoRecorderEngine(
             Log.e(TAG, "Failed stopping VideoRecorderEngine", e)
             cleanupAfterFailure()
             Result.failure(e)
+        }
+    }
+
+    private fun createVideoFormat(
+        width: Int,
+        height: Int,
+        bitrate: Int,
+        fps: Int,
+        useHighProfile: Boolean,
+    ): MediaFormat {
+        return MediaFormat.createVideoFormat(AxisEngineConstants.VIDEO_MIME_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (useHighProfile) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                val level = if (width >= 2160 || height >= 3840) {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                } else {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel41
+                }
+                setInteger(MediaFormat.KEY_LEVEL, level)
+            }
         }
     }
 

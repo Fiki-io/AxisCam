@@ -102,6 +102,7 @@ class NativeEngineBridge : Closeable {
         exposureTimeNs: Long,
         rollingShutterSkewNs: Long,
         fovPortraitHorizontalRad: Float,
+        sensorOrientation: Int,
         isFrontCamera: Boolean,
     ) {
         val h = handle.get()
@@ -112,6 +113,7 @@ class NativeEngineBridge : Closeable {
                 exposureTimeNs,
                 rollingShutterSkewNs,
                 fovPortraitHorizontalRad,
+                sensorOrientation,
                 isFrontCamera,
             )
         }
@@ -175,6 +177,7 @@ class NativeEngineBridge : Closeable {
             exposureTimeNs: Long,
             rollingShutterSkewNs: Long,
             fovPortraitHorizontalRad: Float,
+            sensorOrientation: Int,
             isFrontCamera: Boolean,
         )
         @JvmStatic private external fun nativeBuildFrameMesh(

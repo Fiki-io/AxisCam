@@ -45,10 +45,11 @@ ZoomStepResult ZoomSpringEngine::step(float dtSec) {
 
     const double dt = std::max(kMinStepDtSec, std::min(kMaxStepDtSec, static_cast<double>(dtSec)));
 
-    // Semi-implicit Euler spring integration in logarithmic zoom space
+    // Semi-implicit Euler spring integration in logarithmic zoom space with cinema slew-rate cap
     const double displacement = currentLogZoom_ - targetLogZoom_;
     const double accel = -kZoomSpringStiffness * displacement - kZoomSpringDamping * velocityLogZoom_;
     velocityLogZoom_ += accel * dt;
+    velocityLogZoom_ = std::max(-kMaxZoomLogVelocity, std::min(kMaxZoomLogVelocity, velocityLogZoom_));
     currentLogZoom_ += velocityLogZoom_ * dt;
 
     const double minLog = std::log(minZoom_);
@@ -72,10 +73,9 @@ ZoomStepResult ZoomSpringEngine::step(float dtSec) {
     const double effectiveZoom = std::exp(currentLogZoom_);
 
     // Dual-stage seamless handover:
-    // - [minZoom .. maxLosslessGpuZoom]: keep Camera2 at minZoom (1.0x) and zoom purely in GPU shader
-    //   using 4K oversampled pixels (zero HAL lag, 1:1 sensor sharpness up to 2x on 1080p).
-    // - Above maxLosslessGpuZoom: request Camera2 hardwareZoom = effectiveZoom / maxLosslessGpuZoom,
-    //   while GPU residual = effectiveZoom / appliedHardwareZoom absorbs frame-to-frame HAL latency.
+    // - [minZoom .. maxLosslessGpuZoom]: keep Camera2 at 1.0x and zoom purely in GPU shader
+    // - Above maxLosslessGpuZoom: request Camera2 hardwareZoom = effectiveZoom / maxLosslessGpuZoom
+    //   while GPU residual absorbs 100% of HAL pipeline latency without stalling.
     double requestedHwZoom = 1.0;
     if (effectiveZoom > maxLosslessGpuZoom_) {
         requestedHwZoom = std::max(1.0, std::min(maxZoom_, effectiveZoom / maxLosslessGpuZoom_));
@@ -85,7 +85,7 @@ ZoomStepResult ZoomSpringEngine::step(float dtSec) {
 
     const double safeAppliedHw = std::max(1.0, appliedHardwareZoom_);
     double gpuZoom = (effectiveZoom >= 1.0) ? (effectiveZoom / safeAppliedHw) : 1.0;
-    gpuZoom = std::max(1.0, std::min(6.0, gpuZoom));
+    gpuZoom = std::max(1.0, std::min(16.0, gpuZoom));
 
     return {
         static_cast<float>(effectiveZoom),

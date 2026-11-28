@@ -20,6 +20,7 @@ import com.example.engine.model.FrameSensorMetadata
 import com.example.engine.nativebridge.NativeEngineBridge
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.ShortBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -63,6 +64,7 @@ class CameraGlRenderer(
     @Volatile private var pendingSessionStreamSize: Size? = null
     @Volatile private var isRecording = false
     @Volatile private var recordStartElapsedNs = 0L
+    @Volatile private var firstRecordedSensorTsNs = -1L
     @Volatile private var lastEncoderPtsNs = -1L
     @Volatile private var hasFrameAvailable = false
     @Volatile private var latestGyroAnchorNs = 0L
@@ -77,7 +79,9 @@ class CameraGlRenderer(
     private var hasBootMinusMonoOffset = false
     private var lastTelemetryEmitMs = 0L
 
+    private val captureStartZoomCache = ConcurrentHashMap<Long, Float>()
     private val metadataCache = ConcurrentHashMap<Long, FrameSensorMetadata>()
+    private val meshIndexBuffer: ShortBuffer = buildGridIndexBuffer()
     private var pendingPhotoCallback: ((Result<Bitmap>) -> Unit)? = null
     private var pendingPhotoWidth = 2160
     private var pendingPhotoHeight = 3840
@@ -166,6 +170,14 @@ class CameraGlRenderer(
         latestGyroAnchorNs = tsNs
     }
 
+    fun submitCaptureStartZoom(timestampNs: Long, requestedHwZoom: Float) {
+        captureStartZoomCache[timestampNs] = requestedHwZoom
+        if (captureStartZoomCache.size > 36) {
+            val oldest = captureStartZoomCache.keys.minOrNull()
+            if (oldest != null) captureStartZoomCache.remove(oldest)
+        }
+    }
+
     fun submitFrameMetadata(metadata: FrameSensorMetadata) {
         metadataCache[metadata.timestampNs] = metadata
         if (metadataCache.size > 28) {
@@ -229,6 +241,7 @@ class CameraGlRenderer(
                 encoderWidth = width
                 encoderHeight = height
                 recordStartElapsedNs = startElapsedNs
+                firstRecordedSensorTsNs = -1L
                 lastEncoderPtsNs = -1L
                 isRecording = true
             } catch (e: Exception) {
@@ -383,6 +396,7 @@ class CameraGlRenderer(
                 if (cameraChanged) {
                     lastFrameAppliedHwZoom = 1.0f
                     lastRequestedHwZoom = 1.0f
+                    captureStartZoomCache.clear()
                     metadataCache.clear()
                 }
                 rebuildOrientationMatrix(pendingProfile)
@@ -408,8 +422,12 @@ class CameraGlRenderer(
             val meta = findMetadataForTimestamp(rawTsNs)
             val rollingSkewNs = meta?.rollingShutterSkewNs ?: 11_000_000L
             val exposureTimeNs = meta?.exposureTimeNs ?: 10_000_000L
-            if (meta != null) {
-                lastFrameAppliedHwZoom = meta.appliedHardwareZoom.coerceAtLeast(0.5f)
+
+            // Prefer onCaptureCompleted applied zoom if already arrived; otherwise use guaranteed
+            // onCaptureStarted zoom (which arrives 35-50ms BEFORE onFrameAvailable for this exact timestamp).
+            val exactHwZoom = meta?.appliedHardwareZoom ?: findCaptureStartZoomForTimestamp(rawTsNs)
+            if (exactHwZoom != null) {
+                lastFrameAppliedHwZoom = exactHwZoom.coerceAtLeast(0.5f)
             }
 
             currentGpuZoom = computeCurrentGpuZoom(profile, currentEffectiveZoom, lastFrameAppliedHwZoom)
@@ -423,6 +441,7 @@ class CameraGlRenderer(
                 exposureTimeNs = exposureTimeNs,
                 rollingShutterSkewNs = rollingSkewNs,
                 fovPortraitHorizontalRad = effectiveFov.first,
+                sensorOrientation = profile.sensorOrientation,
                 isFrontCamera = profile.isFront,
             )
 
@@ -438,8 +457,15 @@ class CameraGlRenderer(
 
             // 2. Render identical stabilized frame to MediaCodec Encoder Surface (read-only mesh build)
             if (isRecording && encoderSurface != EGL14.EGL_NO_SURFACE) {
-                val nowElapsedNs = SystemClock.elapsedRealtimeNanos()
-                var ptsNs = (nowElapsedNs - recordStartElapsedNs).coerceAtLeast(0L)
+                // Use hardware SENSOR_TIMESTAMP spacing for rock-steady crystal-clock video frame pacing
+                var ptsNs = if (rawTsNs > 0L) {
+                    if (firstRecordedSensorTsNs < 0L) {
+                        firstRecordedSensorTsNs = rawTsNs
+                    }
+                    (rawTsNs - firstRecordedSensorTsNs).coerceAtLeast(0L)
+                } else {
+                    (SystemClock.elapsedRealtimeNanos() - recordStartElapsedNs).coerceAtLeast(0L)
+                }
                 if (ptsNs <= lastEncoderPtsNs) {
                     ptsNs = lastEncoderPtsNs + 1_000_000L
                 }
@@ -608,10 +634,41 @@ class CameraGlRenderer(
         GLES20.glEnableVertexAttribArray(aTexCoordLoc)
         GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, strideBytes, vertexBuffer)
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, AxisEngineConstants.MESH_VERTICES)
+        meshIndexBuffer.position(0)
+        GLES20.glDrawElements(
+            GLES20.GL_TRIANGLES,
+            AxisEngineConstants.MESH_INDEX_COUNT,
+            GLES20.GL_UNSIGNED_SHORT,
+            meshIndexBuffer,
+        )
 
         GLES20.glDisableVertexAttribArray(aPositionLoc)
         GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+    }
+
+    private fun buildGridIndexBuffer(): ShortBuffer {
+        val quads = AxisEngineConstants.MESH_GRID_QUADS
+        val pts = AxisEngineConstants.MESH_GRID_POINTS
+        val buf = ByteBuffer
+            .allocateDirect(AxisEngineConstants.MESH_INDEX_COUNT * Short.SIZE_BYTES)
+            .order(ByteOrder.nativeOrder())
+            .asShortBuffer()
+        for (r in 0 until quads) {
+            for (c in 0 until quads) {
+                val topLeft = (r * pts + c).toShort()
+                val topRight = (r * pts + c + 1).toShort()
+                val bottomLeft = ((r + 1) * pts + c).toShort()
+                val bottomRight = ((r + 1) * pts + c + 1).toShort()
+                buf.put(topLeft)
+                buf.put(bottomLeft)
+                buf.put(topRight)
+                buf.put(topRight)
+                buf.put(bottomLeft)
+                buf.put(bottomRight)
+            }
+        }
+        buf.position(0)
+        return buf
     }
 
     private fun computeSensorPortraitAspect(profile: CameraLensProfile): Float {
@@ -663,8 +720,22 @@ class CameraGlRenderer(
         return if (profile.isAuxiliaryWide) {
             (effectiveZoom / AUX_WIDE_BASE_ZOOM).coerceIn(1.0f, 3.0f)
         } else {
-            (effectiveZoom / frameAppliedHwZoom.coerceAtLeast(1.0f)).coerceIn(1.0f, 6.0f)
+            (effectiveZoom / frameAppliedHwZoom.coerceAtLeast(1.0f)).coerceIn(1.0f, 16.0f)
         }
+    }
+
+    private fun findCaptureStartZoomForTimestamp(rawTsNs: Long): Float? {
+        captureStartZoomCache[rawTsNs]?.let { return it }
+        var best: Float? = null
+        var bestDelta = 2_500_000L
+        for ((ts, zoom) in captureStartZoomCache) {
+            val delta = abs(ts - rawTsNs)
+            if (delta < bestDelta) {
+                bestDelta = delta
+                best = zoom
+            }
+        }
+        return best
     }
 
     private fun findMetadataForTimestamp(rawTsNs: Long): FrameSensorMetadata? {

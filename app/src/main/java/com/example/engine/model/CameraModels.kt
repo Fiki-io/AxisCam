@@ -6,9 +6,10 @@ import android.util.Size
 
 object AxisEngineConstants {
     const val NATIVE_LIBRARY_NAME = "axiscam_engine"
-    const val MESH_STRIPS = 24
-    const val MESH_ROWS = MESH_STRIPS + 1
-    const val MESH_VERTICES = MESH_ROWS * 2
+    const val MESH_GRID_QUADS = 12
+    const val MESH_GRID_POINTS = MESH_GRID_QUADS + 1
+    const val MESH_VERTICES = MESH_GRID_POINTS * MESH_GRID_POINTS
+    const val MESH_INDEX_COUNT = MESH_GRID_QUADS * MESH_GRID_QUADS * 6
     const val FLOATS_PER_VERTEX = 4
     const val TOTAL_MESH_FLOATS = MESH_VERTICES * FLOATS_PER_VERTEX
     const val TOTAL_MESH_BYTES = TOTAL_MESH_FLOATS * Float.SIZE_BYTES
@@ -72,6 +73,9 @@ data class CameraLensProfile(
     val supportsFlash: Boolean,
     val supportsManualSensor: Boolean,
     val supportsAutoFocus: Boolean,
+    val supportsFastNoiseReduction: Boolean,
+    val supportsFastEdge: Boolean,
+    val supportsAutoAntibanding: Boolean,
     val minZoom: Float,
     val maxZoom: Float,
     val fovPortraitHorizontalRad: Float,
@@ -81,6 +85,7 @@ data class CameraLensProfile(
     val exposureCompRange: Range<Int>,
     val exposureCompStep: Float,
     val supportedFps: List<Int>,
+    val best2kStreamSize: Size,
     val best16x9StreamSize: Size,
     val bestOpenGateStreamSize: Size,
     val bestPhotoSize: Size,
